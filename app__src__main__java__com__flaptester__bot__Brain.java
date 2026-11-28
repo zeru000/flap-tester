@@ -68,6 +68,7 @@ final class Brain {
 
     // stats for display
     String lastCause = "-";
+    String lastInfo = "";
     int lastScore = 0;
     boolean isDay;
     private boolean themeInit;
@@ -96,7 +97,7 @@ final class Brain {
             bx = r.bx; brad = r.br; birdY = r.by; lastBirdT = t;
         }
         // a repeated (unchanged) frame carries no motion information: do not let it drag the speed estimates to zero
-        if (!frameStatic) updateTracks(r, t);
+        if (!frameStatic && running && r.birdFound) updateTracks(r, t);
         lastPickups = r.pickups;
         obstaclesSeen = r.obstacles.size();
 
@@ -142,6 +143,7 @@ final class Brain {
         measuring = false;
         stillSince = -1;
         bn = 0;
+        if (speed < 0.3 * w || speed > 0.9 * w) speed = 0.49 * w; // typical cactus speed seen in your logs
         P.attempts++;
     }
 
@@ -149,6 +151,7 @@ final class Brain {
         running = false;
         dynSince = -1; staticSince = -1; lastRestartT = t; idleStart = t;
         String cause = classify();
+        lastInfo = describeDeath();
         learnFromDeath(cause);
         lastCause = cause;
         lastScore = score;
@@ -237,7 +240,8 @@ final class Brain {
         if (!vs.isEmpty()) {
             Collections.sort(vs);
             double med = vs.get(vs.size() / 2);
-            if (speed < 0) speed = med;
+            if (med < 0.3 * w || med > 0.9 * w) { /* junk reading: ignore */ }
+            else if (speed < 0) speed = med;
             else {
                 double a = Math.abs(med - speed) > 0.15 * speed ? 0.3 : 0.1; // react quickly to speed changes
                 speed += a * (med - speed);
@@ -486,6 +490,19 @@ final class Brain {
     }
 
     // ===================================================================
+    private String describeDeath() {
+        Snap s = snap;
+        if (s == null || s.br <= 0) return "nosnap";
+        java.util.Locale L = java.util.Locale.US;
+        StringBuilder sb = new StringBuilder();
+        sb.append(String.format(L, "y %.2f vy %.2f br %.3f tap %.2fs pb %.2f", s.y / h, s.vy / h, s.br / w, s.tapAge, pb / h));
+        if (s.obs.isEmpty()) sb.append(" obs none");
+        for (float[] o : s.obs) {
+            sb.append(String.format(L, " [dx %.2f w %.2f gap %.2f-%.2f]", (o[0] - s.bx) / w, (o[1] - o[0]) / w, o[2] / h, o[3] / h));
+        }
+        return sb.toString().replace(',', ' ');
+    }
+
     private String classify() {
         Snap s = snap;
         if (s == null || s.br <= 0) return "UNKNOWN";
@@ -506,7 +523,7 @@ final class Brain {
     }
 
     private void learnFromDeath(String cause) {
-        double lr = Math.max(0.25, 1.0 / (1.0 + 0.04 * P.attempts));
+        double lr = 0.4 * Math.max(0.25, 1.0 / (1.0 + 0.04 * P.attempts));
         // keep best-known settings; sometimes fall back to them after a clearly worse run
         // judge settings by the AVERAGE of the last 6 runs, so one lucky run cannot lock the learning
         if (score > P.bestScore) P.bestScore = score;
@@ -541,7 +558,7 @@ final class Brain {
         } else if (c.equals("FLOOR")) {
             P.aimBias -= 0.05 * lr; P.latencyBias += 0.006 * lr; P.deadband -= 0.03 * lr;
         } else {
-            P.margin += (rnd.nextDouble() - 0.5) * 0.04 * lr;
+            // UNKNOWN death: nothing reliable to learn from
         }
         if (snap != null && snap.chasingCoin) P.coinGreed -= 0.15 * lr;
         P.margin -= 0.004; // slow relax so safety margins do not only grow
