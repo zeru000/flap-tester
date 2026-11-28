@@ -26,8 +26,8 @@ final class Params {
         gFrac = c(gFrac, 0.3, 12);
         apexFrac = c(apexFrac, 0.02, 0.45);
         latency = c(latency, 0.02, 0.35);
-        latencyBias = c(latencyBias, -0.03, 0.12);
-        aimBias = c(aimBias, -0.7, 0.7);
+        latencyBias = c(latencyBias, -0.02, 0.04);
+        aimBias = c(aimBias, -0.3, 0.3);
         margin = c(margin, -0.1, 0.4);
         deadband = c(deadband, 0.0, 1.0);
         cooldown = c(cooldown, 0.04, 0.35);
