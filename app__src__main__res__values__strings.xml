@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="a11y_desc">Performs screen taps and shows a small stats overlay for the Flap Tester. It reads only the name of the app in front, never screen text.</string>
+</resources>
