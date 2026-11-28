@@ -26,6 +26,7 @@ final class Vision {
         boolean birdFound;
         float bx, by, br;
         float playBottom;
+        float btnX = -1, btnY = -1; // centre of the big black 'Play again' button, -1 if not seen
         float brightness;        // 0..255 mean luminance of non-obstacle pixels (day/night)
         final List<Obstacle> obstacles = new ArrayList<>();
         final List<Pickup> pickups = new ArrayList<>();
@@ -57,7 +58,8 @@ final class Vision {
     }
 
     static boolean isGreen(int r, int g, int b) {
-        return g > 38 && g * 10 >= b * 9 && g * 100 > r * 104 && g - r > 8;
+        // b must be clearly below g: otherwise the light-blue / pale-green daytime sky counts as 'cactus'
+        return g > 38 && b * 100 < g * 92 && g - b > 16 && g * 100 > r * 104 && g - r > 8;
     }
 
     static boolean isGold(int r, int g, int b) {
@@ -143,7 +145,36 @@ final class Vision {
         }
 
         findBlobs(res, w, h, lastBx, lastBy);
+        findPlayAgain(rgb, res, pb);
         return res;
+    }
+
+    /** Looks for a wide black rounded button in the lower half (the game-over 'Play again' button). */
+    private void findPlayAgain(int[] rgb, Result res, int pb) {
+        int y0 = (int) (h * 0.50f), runStart = -1;
+        int xa = (int) (w * 0.15f), xb = (int) (w * 0.85f);
+        for (int y = y0; y <= pb; y++) {
+            boolean blk = false;
+            if (y < pb) {
+                int dark = 0, n = 0;
+                for (int x = xa; x < xb; x += 3) {
+                    int p = rgb[y * w + x];
+                    if (((p >> 16) & 255) < 40 && ((p >> 8) & 255) < 40 && (p & 255) < 40) dark++;
+                    n++;
+                }
+                blk = dark > n * 0.75f; // the white button label must not split the button
+            }
+            if (blk) { if (runStart < 0) runStart = y; }
+            else if (runStart >= 0) {
+                int len = y - runStart;
+                if (len >= 0.03f * h && len <= 0.12f * h) {
+                    res.btnX = w * 0.5f;
+                    res.btnY = runStart + len * 0.5f;
+                    return;
+                }
+                runStart = -1;
+            }
+        }
     }
 
     private int flagColumns(float minRun) {
