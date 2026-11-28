@@ -124,6 +124,8 @@ public class CaptureService extends Service {
         float oy1 = h - 0.065f * h;
         ignore = new int[]{0, Math.round(oy1 - 0.06f * h), Math.round(0.5f * w), Math.round(oy1)};
 
+        // v2: old saved settings were learned with a broken detector, so start fresh once
+        if (prefs.getInt("ver", 0) < 2) prefs.edit().remove("params").putInt("ver", 2).apply();
         Params p = Params.parse(prefs.getString("params", null));
         brain = new Brain(p, w, h, new Brain.Listener() {
             @Override
@@ -250,7 +252,15 @@ public class CaptureService extends Service {
             if (act == Brain.RESTART) restartStreak++;
             TapService ts = TapService.instance;
             boolean inGame = gamePkg == null || gamePkg.equals(TapService.front);
-            if (ts != null && inGame) ts.tap(realW * 0.55f, realH * 0.55f);
+            if (ts != null && inGame) {
+                float tx = realW * 0.55f, ty = realH * 0.55f;
+                if (act == Brain.RESTART) { // press 'Play again' (seen on screen, else its usual spot)
+                    boolean seen = res.btnY > 0;
+                    tx = seen ? res.btnX * realW / w : realW * 0.5f;
+                    ty = seen ? res.btnY * realH / h : realH * 0.77f;
+                }
+                ts.tap(tx, ty);
+            }
         }
         // game gone for a while: stop poking the screen until the bird shows up again
         if (!brain.running && (restartStreak > 24 || (!res.birdFound && brain.idleSeconds(t) > 30))) {
