@@ -36,6 +36,9 @@ final class Brain {
 
     Params P;
     private Params best;
+    private final double[] recent = new double[6];
+    private int recentN = 0;
+    private double bestAvg = -1;
     private final Listener listener;
     private final Random rnd = new Random(7);
     private final int w, h;
@@ -243,7 +246,7 @@ final class Brain {
         // scoring (estimate of the game score from what we see)
         if (running && bx > 0) {
             for (Track tr : tracks) {
-                if (!tr.scored && tr.x1 < bx - brad) {
+                if (!tr.scored && tr.age >= 2 && tr.x1 < bx - brad) {
                     tr.scored = true; passes++;
                     score += tr.golden ? 20 : 10;
                 }
@@ -253,7 +256,7 @@ final class Brain {
                 if (Math.abs(p.x - bx) < brad + p.r + 6 && Math.abs(p.y - birdY) < brad + p.r + 6) {
                     boolean still = false;
                     for (Vision.Pickup q : r.pickups) if (Math.hypot(q.x - p.x, q.y - p.y) < p.r) still = true;
-                    if (!still) { coins++; score += 10; }
+                    if (!still) { coins++; } // coins are NOT added to score: too many false alarms
                 }
             }
         }
@@ -505,14 +508,24 @@ final class Brain {
     private void learnFromDeath(String cause) {
         double lr = Math.max(0.25, 1.0 / (1.0 + 0.04 * P.attempts));
         // keep best-known settings; sometimes fall back to them after a clearly worse run
-        if (score >= P.bestScore) {
-            P.bestScore = score;
-            best = P.copy();
-        } else if (score < 0.5 * P.bestScore && rnd.nextDouble() < 0.4) {
-            Params b = best.copy();
-            b.attempts = P.attempts; b.bestScore = P.bestScore;
-            b.gFrac = P.gFrac; b.apexFrac = P.apexFrac; b.latency = P.latency; // physics always stays fresh
-            P = b;
+        // judge settings by the AVERAGE of the last 6 runs, so one lucky run cannot lock the learning
+        if (score > P.bestScore) P.bestScore = score;
+        recent[recentN % recent.length] = score;
+        recentN++;
+        if (recentN >= recent.length) {
+            double avg = 0;
+            for (double v : recent) avg += v;
+            avg /= recent.length;
+            if (avg >= bestAvg) {
+                bestAvg = avg;
+                best = P.copy();
+            } else if (avg < 0.6 * bestAvg && rnd.nextDouble() < 0.4) {
+                Params b = best.copy();
+                b.attempts = P.attempts; b.bestScore = P.bestScore;
+                b.gFrac = P.gFrac; b.apexFrac = P.apexFrac; b.latency = P.latency; // physics always stays fresh
+                P = b;
+                recentN = 0; bestAvg = -1; // judge the restored settings fresh
+            }
         }
         boolean narrow = cause.endsWith("_NARROW");
         String c = narrow ? cause.substring(0, cause.length() - 7) : cause;
