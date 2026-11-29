@@ -201,7 +201,7 @@ final class Vision {
                 float fill = cnt / (float) ((x1 - x0 + 1) * (y1 - y0 + 1));
                 float pcy = (y0 + y1 + 1) * 0.5f * B;
                 if (bw >= 0.10f * w && bw <= 0.19f * w && asp > 0.75f && asp < 1.33f && fill > 0.12f && fill < 0.75f
-                        && pcy > 0.18f * h && pcy < 0.84f * pb) { // not the floor scenery
+                        && pcy > 0.18f * h && pcy < 0.70f * h) { // not the floor scenery
                     Pickup p = new Pickup();
                     p.x = (x0 + x1 + 1) * 0.5f * B; p.y = (y0 + y1 + 1) * 0.5f * B; p.r = (bw + bh) * 0.25f;
                     res.pickups.add(p);
