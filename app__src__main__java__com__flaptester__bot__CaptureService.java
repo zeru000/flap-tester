@@ -125,7 +125,7 @@ public class CaptureService extends Service {
         ignore = new int[]{0, Math.round(oy1 - 0.06f * h), Math.round(0.5f * w), Math.round(oy1)};
 
         // v2: old saved settings were learned with a broken detector, so start fresh once
-        if (prefs.getInt("ver", 0) < 3) prefs.edit().remove("params").putInt("ver", 3).apply();
+        if (prefs.getInt("ver", 0) < 4) prefs.edit().remove("params").putInt("ver", 4).apply();
         Params p = Params.parse(prefs.getString("params", null));
         brain = new Brain(p, w, h, new Brain.Listener() {
             @Override
