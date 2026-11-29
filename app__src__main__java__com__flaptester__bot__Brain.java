@@ -195,17 +195,18 @@ final class Brain {
     private final double[] rcT = new double[RB];
     private final float[] rcY = new float[RB], rcV = new float[RB];
     private final byte[] rcF = new byte[RB], rcTap = new byte[RB], rcMask = new byte[RB], rcDep = new byte[RB];
-    private final float[][] rcOb = new float[RB][8]; // 2 nearest obstacles: x0,x1,gapTop,gapBottom
+    private final float[][] rcOb = new float[RB][10]; // 2 nearest obstacles: x0,x1,gapTop,gapBottom, then emoji x,y
     private int rcHead, rcN;
     private int lastMask = -1, lastDepth = -1;
     private double fLastT = -1, fDtSum, fDtMax; private int fCount, fOver50, ovrCount, doomedCount, tapCount;
     private double runStartT;
+    private Vision.Pickup emoNow; private int emoSeen, emoChase;
     private final StringBuilder seq = new StringBuilder();
     String lastTrace = "";
 
     private void recReset(double t) {
         rcHead = 0; rcN = 0; fLastT = -1; fDtSum = 0; fDtMax = 0; fCount = 0; fOver50 = 0;
-        ovrCount = 0; doomedCount = 0; tapCount = 0; runStartT = t; seq.setLength(0);
+        ovrCount = 0; doomedCount = 0; tapCount = 0; emoSeen = 0; emoChase = 0; runStartT = t; seq.setLength(0);
     }
 
     private void record(Vision.Result r, double t, int act) {
@@ -223,6 +224,9 @@ final class Brain {
         // 2 nearest obstacles that are not yet fully behind the bird
         float[] o = rcOb[i];
         java.util.Arrays.fill(o, -1f);
+        Vision.Pickup pe = null;
+        for (Vision.Pickup pk : r.pickups) if (pk.x > bx - 0.03 * w && (pe == null || pk.x < pe.x)) pe = pk;
+        if (pe != null) { o[8] = pe.x; o[9] = pe.y; emoSeen++; }
         Track a = null, b = null;
         for (Track tr : tracks) {
             if (tr.x1 < bx - brad * 1.5f || t - tr.lastT > 0.3) continue;
@@ -244,8 +248,8 @@ final class Brain {
         Locale L = Locale.US;
         StringBuilder sb = new StringBuilder(4096);
         double avgDt = fCount > 0 ? fDtSum / fCount : 0;
-        sb.append(String.format(L, "TRACEv2 w=%d h=%d pb=%.0f runT=%.1f frames=%d fps=%.1f dtMax=%.0fms dt>50ms=%d lastSeen=%.0fms taps=%d planOvr=%d planDoomed=%d",
-                w, h, pb, tEnd - runStartT, fCount, avgDt > 0 ? 1.0 / avgDt : 0, fDtMax * 1000, fOver50, (tEnd - lastBirdT) * 1000, tapCount, ovrCount, doomedCount));
+        sb.append(String.format(L, "TRACEv2 w=%d h=%d pb=%.0f runT=%.1f frames=%d fps=%.1f dtMax=%.0fms dt>50ms=%d lastSeen=%.0fms taps=%d planOvr=%d planDoomed=%d emoSeenFrames=%d emoChaseFrames=%d",
+                w, h, pb, tEnd - runStartT, fCount, avgDt > 0 ? 1.0 / avgDt : 0, fDtMax * 1000, fOver50, (tEnd - lastBirdT) * 1000, tapCount, ovrCount, doomedCount, emoSeen, emoChase));
         sb.append(" SEQ ").append(seq.length() > 0 ? seq.toString() : "-");
         sb.append(" FR ");
         // frames: msBeforeEnd:y:vy:found:tap:mask:depth:o1x0:o1x1:o1gt:o1gb:o2x0:o2x1:o2gt:o2gb  (y,gt,gb in 1/1000 h ; vy in 1/1000 h per s ; x in 1/1000 w ; -1 = none)
@@ -254,10 +258,10 @@ final class Brain {
             int i = ((rcHead - k) % RB + RB) % RB;
             float[] o = rcOb[i];
             sb.append(String.format(L, "%.0f:%.0f:%.0f:%d:%d:%d:%d", (tEnd - rcT[i]) * 1000, 1000 * rcY[i] / h, 1000 * rcV[i] / h, rcF[i], rcTap[i], rcMask[i], rcDep[i]));
-            for (int q = 0; q < 8; q++) {
+            for (int q = 0; q < 10; q++) {
                 float v = o[q];
                 if (v < -0.5f) sb.append(":-");
-                else sb.append(String.format(L, ":%.0f", 1000 * v / ((q & 3) < 2 ? w : h)));
+                else sb.append(String.format(L, ":%.0f", 1000 * v / (q >= 8 ? (q == 8 ? w : h) : ((q & 3) < 2 ? w : h))));
             }
             sb.append('|');
         }
@@ -527,6 +531,19 @@ final class Brain {
         double vE = vyFast + g * tE;
         int mask = planMask(up, s, yE, vE, tE, brad * (1.0 + Math.min(0.15, Math.max(0, P.margin))), g, vj);
         lastMask = mask; lastDepth = planDepth;
+        // emoji (+10): detour for it only when a plan exists that gets it AND still survives the whole horizon with a safety margin
+        Vision.Pickup emo = null;
+        for (Vision.Pickup pk : r.pickups) if (pk.x > bx - 0.03 * w && (emo == null || pk.x < emo.x)) emo = pk;
+        emoNow = emo;
+        if (emo != null && mask > 0 && !Boolean.getBoolean("nochase")) {
+            double tA = (emo.x - bx) / s;
+            if (tA > tE + 0.05 && tA < 2.2) {
+                pEmo = true; pEx = emo.x; pEy = emo.y; pEr = emo.r; pEsp = s;
+                int gm = planMask(up, s, yE, vE, tE, brad * (1.0 + Math.min(0.15, Math.max(0, P.margin))), g, vj, new double[]{0.25, 0.12}, true, tA + 0.3);
+                pEmo = false;
+                if (gm > 0) { mask = gm; emoChase++; }
+            }
+        }
         boolean tap = wantTap;
         if (mask == 1) tap = false;
         else if (mask == 2) tap = true;
@@ -551,6 +568,7 @@ final class Brain {
     private final double[] pOb = new double[6 * 6]; // up to 6 obstacles: x0,x1,speed,centre,half gap,centre velocity
     private int pNo;
     int planDepth;     // steps the best plan survived (debug)
+    private boolean pEmo; private double pEx, pEy, pEr, pEsp; // optional emoji gate: be at the emoji when it passes the bird
 
     private void planAlloc(double vj) {
         int yb = (int) (pb / P_YSTEP) + 3;
@@ -572,6 +590,10 @@ final class Brain {
 
     private boolean pOk(double y, double tr, double rr) {
         if (y < rr || y > pb - rr) return false;
+        if (pEmo) {
+            double ex = pEx - pEsp * tr;
+            if (Math.abs(ex - bx) <= 0.25 * (pEr + brad) && Math.abs(y - pEy) > 0.7 * (pEr + brad)) return false;
+        }
         for (int j = 0; j < pNo; j++) {
             int o = j * 6;
             double xl = pOb[o] - pOb[o + 2] * tr, xr = pOb[o + 1] - pOb[o + 2] * tr;
@@ -636,6 +658,12 @@ final class Brain {
 
     /** Runs the planner at decreasing safety margins and returns the mask of the first (largest) margin that survives the whole horizon. */
     private int planMask(List<Track> up, double s, double y0, double v0, double tE, double rad, double g, double vj) {
+        return planMask(up, s, y0, v0, tE, rad, g, vj, new double[]{0.30, 0.15, 0.0}, false, 0);
+    }
+
+    /** needFull: return -1 unless some plan survives the whole horizon (used for the optional emoji detour). */
+    private int planMask(List<Track> up, double s, double y0, double v0, double tE, double rad, double g, double vj,
+                         double[] lv, boolean needFull, double minHorizon) {
         pNo = 0;
         double lastClear = 0;
         for (Track o : up) {
@@ -647,8 +675,7 @@ final class Brain {
             pNo++;
             lastClear = Math.max(lastClear, (o.x1 - (bx - rad)) / sp);
         }
-        double horizon = Math.min(2.6, Math.max(0.9, tE + lastClear + 0.15));
-        double[] lv = {0.30, 0.15, 0.0};
+        double horizon = Math.min(2.6, Math.max(Math.max(0.9, minHorizon), tE + lastClear + 0.15));
         int best = 0, bestDepth = -1;
         for (double e : lv) {
             int m = plan(y0, v0, tE, rad + e * brad, horizon, g, vj);
@@ -657,7 +684,7 @@ final class Brain {
             if (planDepth > bestDepth) { bestDepth = planDepth; best = m; }
         }
         planDepth = bestDepth;
-        return best;
+        return needFull ? -1 : best;
     }
 
     private void registerTap(double t) {
