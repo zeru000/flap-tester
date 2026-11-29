@@ -27,8 +27,9 @@ final class Brain {
         double vx;            // px/s (negative = moving left)
         double lastT;
         int age;
-        boolean scored;
+        boolean scored, logged;
         float width = -1;
+        double vcMax;
     }
 
     private static final class Snap {
@@ -85,6 +86,14 @@ final class Brain {
 
     // ===================================================================
     int onFrame(Vision.Result r, double t, boolean frameStatic) {
+        lastMask = -1; lastDepth = -1;
+        boolean was = running;
+        int act = onFrameInner(r, t, frameStatic);
+        if (was && !frameStatic) record(r, t, act);
+        return act;
+    }
+
+    private int onFrameInner(Vision.Result r, double t, boolean frameStatic) {
         pb = r.playBottom > 0 ? r.playBottom : h;
         boolean day = r.brightness > 105;
         if (themeInit && day != isDay) themeSwitches++;
@@ -159,6 +168,7 @@ final class Brain {
         bn = 0;
         phase = 0; turnValid = false; turnT = -1; apexT = -1; vy = 0; vyFast = 0; estT = -1;
         lostFrames = 0; lostMax = 0; lostSince = -1;
+        recReset(t);
         if (speed < 0.3 * w || speed > 0.9 * w) speed = 0.49 * w; // typical cactus speed seen in your logs
         P.attempts++;
     }
@@ -168,12 +178,90 @@ final class Brain {
         dynSince = -1; staticSince = -1; lastRestartT = t; idleStart = t;
         String cause = classify();
         lastInfo = describeDeath();
+        for (Track tr : tracks) if (!tr.logged && tr.age >= 2) { tr.logged = true; seqAdd(tr); }
+        lastTrace = buildTrace(t);
         learnFromDeath(cause);
         lastCause = cause;
         lastScore = score;
         if (listener != null) listener.onRunEnded(P.attempts, score, cause, P);
         tracks.clear();
         bn = 0;
+    }
+
+
+    // ===================================================================
+    // Black-box recorder: the last ~2.5 s before every death + a summary of the whole run, written on the run's log line.
+    private static final int RB = 200;
+    private final double[] rcT = new double[RB];
+    private final float[] rcY = new float[RB], rcV = new float[RB];
+    private final byte[] rcF = new byte[RB], rcTap = new byte[RB], rcMask = new byte[RB], rcDep = new byte[RB];
+    private final float[][] rcOb = new float[RB][8]; // 2 nearest obstacles: x0,x1,gapTop,gapBottom
+    private int rcHead, rcN;
+    private int lastMask = -1, lastDepth = -1;
+    private double fLastT = -1, fDtSum, fDtMax; private int fCount, fOver50, ovrCount, doomedCount, tapCount;
+    private double runStartT;
+    private final StringBuilder seq = new StringBuilder();
+    String lastTrace = "";
+
+    private void recReset(double t) {
+        rcHead = 0; rcN = 0; fLastT = -1; fDtSum = 0; fDtMax = 0; fCount = 0; fOver50 = 0;
+        ovrCount = 0; doomedCount = 0; tapCount = 0; runStartT = t; seq.setLength(0);
+    }
+
+    private void record(Vision.Result r, double t, int act) {
+        if (fLastT >= 0) {
+            double d = t - fLastT;
+            if (d < 1.0) { fDtSum += d; fCount++; if (d > fDtMax) fDtMax = d; if (d > 0.05) fOver50++; }
+        }
+        fLastT = t;
+        int i = rcHead;
+        rcT[i] = t; rcY[i] = birdY; rcV[i] = (float) vyFast;
+        rcF[i] = (byte) (r.birdFound ? 1 : 0); rcTap[i] = (byte) (act == TAP ? 1 : 0);
+        rcMask[i] = (byte) lastMask; rcDep[i] = (byte) Math.max(-1, Math.min(120, lastDepth));
+        if (act == TAP) tapCount++;
+        if (lastMask == 0) doomedCount++;
+        // 2 nearest obstacles that are not yet fully behind the bird
+        float[] o = rcOb[i];
+        java.util.Arrays.fill(o, -1f);
+        Track a = null, b = null;
+        for (Track tr : tracks) {
+            if (tr.x1 < bx - brad * 1.5f || t - tr.lastT > 0.3) continue;
+            if (a == null || tr.x0 < a.x0) { b = a; a = tr; } else if (b == null || tr.x0 < b.x0) b = tr;
+        }
+        if (a != null) { o[0] = a.x0; o[1] = a.x1; o[2] = a.gapTop; o[3] = a.gapBottom; }
+        if (b != null) { o[4] = b.x0; o[5] = b.x1; o[6] = b.gapTop; o[7] = b.gapBottom; }
+        rcHead = (rcHead + 1) % RB; if (rcN < RB) rcN++;
+    }
+
+    private void seqAdd(Track tr) {
+        if (tr.gapSize <= 0 || seq.length() > 2200) return;
+        seq.append(String.format(Locale.US, "%d:%d:%d:%d:%d|", Math.round(1000 * tr.gapTop / h), Math.round(1000 * tr.gapBottom / h),
+                Math.round(1000 * Math.max(0, tr.width) / w), Math.round(1000 * Math.max(Math.abs(tr.vcMax), 0) / h),
+                Math.round(1000 * (spd(tr, speed > 0 ? speed : 0.5 * w)) / w)));
+    }
+
+    private String buildTrace(double tEnd) {
+        Locale L = Locale.US;
+        StringBuilder sb = new StringBuilder(4096);
+        double avgDt = fCount > 0 ? fDtSum / fCount : 0;
+        sb.append(String.format(L, "TRACEv2 w=%d h=%d pb=%.0f runT=%.1f frames=%d fps=%.1f dtMax=%.0fms dt>50ms=%d lastSeen=%.0fms taps=%d planOvr=%d planDoomed=%d",
+                w, h, pb, tEnd - runStartT, fCount, avgDt > 0 ? 1.0 / avgDt : 0, fDtMax * 1000, fOver50, (tEnd - lastBirdT) * 1000, tapCount, ovrCount, doomedCount));
+        sb.append(" SEQ ").append(seq.length() > 0 ? seq.toString() : "-");
+        sb.append(" FR ");
+        // frames: msBeforeEnd:y:vy:found:tap:mask:depth:o1x0:o1x1:o1gt:o1gb:o2x0:o2x1:o2gt:o2gb  (y,gt,gb in 1/1000 h ; vy in 1/1000 h per s ; x in 1/1000 w ; -1 = none)
+        int n = Math.min(rcN, 100); // about 3 s
+        for (int k = n; k >= 1; k--) {
+            int i = ((rcHead - k) % RB + RB) % RB;
+            float[] o = rcOb[i];
+            sb.append(String.format(L, "%.0f:%.0f:%.0f:%d:%d:%d:%d", (tEnd - rcT[i]) * 1000, 1000 * rcY[i] / h, 1000 * rcV[i] / h, rcF[i], rcTap[i], rcMask[i], rcDep[i]));
+            for (int q = 0; q < 8; q++) {
+                float v = o[q];
+                if (v < -0.5f) sb.append(":-");
+                else sb.append(String.format(L, ":%.0f", 1000 * v / ((q & 3) < 2 ? w : h)));
+            }
+            sb.append('|');
+        }
+        return sb.toString().replace(',', ' ').replace('\n', ' ');
     }
 
     // ---------------------------------------------------------------
@@ -251,6 +339,7 @@ final class Brain {
                 }
             }
             if (Math.abs(tr.vc) < 0.04 * h) tr.vcUse = 0; else tr.vcUse = tr.vc;
+            if (tr.age >= 3 && Math.abs(tr.vc) > Math.abs(tr.vcMax)) tr.vcMax = tr.vc;
             tr.cy = ncy;
             tr.gapTop = o.gapTop; tr.gapBottom = o.gapBottom; tr.gapSize = o.gapBottom - o.gapTop;
             tr.lastT = t;
@@ -277,6 +366,7 @@ final class Brain {
                 if (!tr.scored && tr.age >= 2 && tr.x1 < bx - brad) {
                     tr.scored = true;
                     score += 10;
+                    if (!tr.logged) { tr.logged = true; seqAdd(tr); }
                 }
             }
         }
@@ -436,10 +526,12 @@ final class Brain {
         // the planner overrides the centre rule only when one of the two choices would lead to a certain crash
         double vE = vyFast + g * tE;
         int mask = planMask(up, s, yE, vE, tE, brad * (1.0 + Math.min(0.15, Math.max(0, P.margin))), g, vj);
+        lastMask = mask; lastDepth = planDepth;
         boolean tap = wantTap;
         if (mask == 1) tap = false;
         else if (mask == 2) tap = true;
         if (DEBUG && tap != wantTap) System.out.printf("   PLAN override t=%.2f mask=%d depth=%d wantTap=%b%n", t, mask, planDepth, wantTap);
+        if (tap != wantTap) ovrCount++;
         if (tap) { registerTap(t); return TAP; }
         return NONE;
     }
