@@ -149,8 +149,65 @@ final class Vision {
         }
 
         findBird(res, rgb, w, h, pb);
+        findPickups(res, pb);
         findPlayAgain(rgb, res, pb);
         return res;
+    }
+
+
+    // ---- emoji pickups (round face with a ring; worth +10): blobs of warm colours that are round and bird-sized ----
+    private int[] blk; private boolean[] blkSeen; private int[] blkStack;
+    private void findPickups(Result res, int pb) {
+        final int B = 3;
+        int gw = w / B, gh = pb / B;
+        if (gw <= 0 || gh <= 0) return;
+        if (blk == null || blk.length < gw * gh) { blk = new int[gw * gh]; blkSeen = new boolean[gw * gh]; blkStack = new int[gw * gh]; }
+        java.util.Arrays.fill(blkSeen, 0, gw * gh, false);
+        int hudB = (int) (HUD_FRAC * h) / B;
+        int xminB = (int) ((BIRD_X + 0.10f) * w) / B;
+        // a block is "warm" when enough of its pixels are fire / gold / yellow
+        for (int gy = 0; gy < gh; gy++) {
+            for (int gx = 0; gx < gw; gx++) {
+                int n = 0;
+                for (int dy = 0; dy < B; dy++) {
+                    int row = (gy * B + dy) * w + gx * B;
+                    for (int dx = 0; dx < B; dx++) { byte c = cls[row + dx]; if (c == 2 || c == 3 || c == 4) n++; }
+                }
+                blk[gy * gw + gx] = n >= 2 ? 1 : 0;
+            }
+        }
+        for (int gy = hudB; gy < gh; gy++) {
+            for (int gx = xminB; gx < gw; gx++) {
+                int idx = gy * gw + gx;
+                if (blk[idx] == 0 || blkSeen[idx]) continue;
+                int sp = 0, cnt = 0, x0 = gx, x1 = gx, y0 = gy, y1 = gy;
+                blkStack[sp++] = idx; blkSeen[idx] = true;
+                while (sp > 0) {
+                    int c = blkStack[--sp];
+                    int cy = c / gw, cx = c - cy * gw;
+                    cnt++;
+                    if (cx < x0) x0 = cx; if (cx > x1) x1 = cx; if (cy < y0) y0 = cy; if (cy > y1) y1 = cy;
+                    for (int ny = cy - 1; ny <= cy + 1; ny++) {
+                        if (ny < hudB || ny >= gh) continue;
+                        for (int nx = cx - 1; nx <= cx + 1; nx++) {
+                            if (nx < xminB || nx >= gw) continue;
+                            int ni = ny * gw + nx;
+                            if (blk[ni] != 0 && !blkSeen[ni]) { blkSeen[ni] = true; blkStack[sp++] = ni; }
+                        }
+                    }
+                }
+                float bw = (x1 - x0 + 1) * B, bh = (y1 - y0 + 1) * B;
+                float asp = bw / bh;
+                float fill = cnt / (float) ((x1 - x0 + 1) * (y1 - y0 + 1));
+                float pcy = (y0 + y1 + 1) * 0.5f * B;
+                if (bw >= 0.10f * w && bw <= 0.19f * w && asp > 0.75f && asp < 1.33f && fill > 0.12f && fill < 0.75f
+                        && pcy > 0.18f * h && pcy < 0.84f * pb) { // not the floor scenery
+                    Pickup p = new Pickup();
+                    p.x = (x0 + x1 + 1) * 0.5f * B; p.y = (y0 + y1 + 1) * 0.5f * B; p.r = (bw + bh) * 0.25f;
+                    res.pickups.add(p);
+                }
+            }
+        }
     }
 
     /** Looks for a wide black rounded button in the lower half (the game-over 'Play again' button). */
