@@ -22,6 +22,8 @@ final class Brain {
 
     private static final class Track {
         float x0, x1, gapTop, gapBottom, gapSize;
+        float cy = -1;        // gap centre (px)
+        double vc, vcUse;     // gap centre velocity px/s (moving cactus), + = down
         double vx;            // px/s (negative = moving left)
         double lastT;
         int age;
@@ -70,6 +72,8 @@ final class Brain {
     private boolean themeInit;
     int themeSwitches;
     int obstaclesSeen;
+    private int lostFrames; private double lostMax, lostSince = -1; private int lostRuns;
+    private double estT = -1; private float estY; private double estV;
     private Snap snap = new Snap();
 
     Brain(Params p, int w, int h, Listener l) {
@@ -92,7 +96,7 @@ final class Brain {
             bx = r.bx; brad = r.br; birdY = r.by; lastBirdT = t;
             if (!frameStatic) pushBird(t, r.by);
         }
-        if (!frameStatic && running && r.birdFound) updateTracks(r, t);
+        if (!frameStatic && running && (r.birdFound || (lastBirdT >= 0 && t - lastBirdT < 0.3))) updateTracks(r, t);
         obstaclesSeen = r.obstacles.size();
 
         if (!running) {
@@ -110,9 +114,24 @@ final class Brain {
 
         // ---- death detection ----
         if (!r.birdFound) {
-            if (lastBirdT >= 0 && t - lastBirdT > 0.45) endRun(t);
+            lostFrames++;
+            if (lostSince < 0) lostSince = lastBirdT >= 0 ? lastBirdT : t;
+            lostMax = Math.max(lostMax, t - lostSince);
+            if (lastBirdT >= 0 && t - lastBirdT > 0.45) { endRun(t); return NONE; }
+            // short loss of the bird (vision flicker): keep flying on a prediction so we never stop tapping
+            if (!frameStatic && estT >= 0 && bn >= 3 && t - lastBirdT < 0.3) {
+                double dt = t - estT;
+                if (dt > 0 && dt < 0.2) {
+                    estY += estV * dt + 0.5 * gPx() * dt * dt;
+                    estV += gPx() * dt;
+                    estT = t;
+                    birdY = estY; vyFast = estV;
+                    return control(t, r);
+                }
+            }
             return NONE;
         }
+        lostSince = -1;
         if (frameStatic) {
             if (staticSince < 0) staticSince = t;
             if (t - staticSince > 0.9) { endRun(t); return NONE; }
@@ -122,6 +141,7 @@ final class Brain {
 
         if (bn < 2) return NONE;
         trackPhysics(t);
+        estT = t; estY = birdY; estV = vyFast;
         return control(t, r);
     }
 
@@ -137,7 +157,8 @@ final class Brain {
         tracks.clear();
         stillSince = -1;
         bn = 0;
-        phase = 0; turnValid = false; turnT = -1; apexT = -1; vy = 0; vyFast = 0;
+        phase = 0; turnValid = false; turnT = -1; apexT = -1; vy = 0; vyFast = 0; estT = -1;
+        lostFrames = 0; lostMax = 0; lostSince = -1;
         if (speed < 0.3 * w || speed > 0.9 * w) speed = 0.49 * w; // typical cactus speed seen in your logs
         P.attempts++;
     }
@@ -191,7 +212,7 @@ final class Brain {
         Collections.sort(obs, new Comparator<Vision.Obstacle>() {
             public int compare(Vision.Obstacle a, Vision.Obstacle b) { return Float.compare(a.x0, b.x0); }
         });
-        boolean[] used = new boolean[tracks.size()];
+        boolean[] used = new boolean[tracks.size() + obs.size() + 1];
         for (Vision.Obstacle o : obs) {
             boolean truncRight = o.x1 >= w - 3;
             int bi = -1; float bd = 1e9f;
@@ -221,6 +242,16 @@ final class Brain {
             tr.x0 = o.x0;
             if (!truncRight) { tr.x1 = o.x1; tr.width = o.x1 - o.x0; }
             else tr.x1 = o.x0 + (tr.width > 0 ? tr.width : 0.26f * w);
+            float ncy = (o.gapTop + o.gapBottom) * 0.5f;
+            if (tr.cy >= 0 && tr.age >= 1) {
+                double dtc = t - tr.lastT;
+                if (dtc > 0.004 && dtc < 0.2) {
+                    double inst = Math.max(-1.5 * h, Math.min(1.5 * h, (ncy - tr.cy) / dtc));
+                    tr.vc = tr.age < 3 ? inst * 0.5 : tr.vc * 0.8 + inst * 0.2;
+                }
+            }
+            if (Math.abs(tr.vc) < 0.04 * h) tr.vcUse = 0; else tr.vcUse = tr.vc;
+            tr.cy = ncy;
             tr.gapTop = o.gapTop; tr.gapBottom = o.gapBottom; tr.gapSize = o.gapBottom - o.gapTop;
             tr.lastT = t;
         }
@@ -252,6 +283,11 @@ final class Brain {
     }
 
     // ---------------------------------------------------------------
+    /** each cactus may move at its own speed: use its own measured speed when we have one */
+    private double spd(Track tr, double dflt) {
+        return (tr != null && tr.age >= 3 && tr.vx < -0.25 * w && tr.vx > -1.3 * w) ? -tr.vx : dflt;
+    }
+
     private double gPx() { return P.gFrac * h; }
     private double apexPx() { return P.apexFrac * h; }
     private double tau() { return P.latency; }
@@ -344,23 +380,40 @@ final class Brain {
         Track after = up.size() > 1 ? up.get(1) : null;
         boolean inside = focus != null && focus.x0 < bx + rad;
         Track tgt = focus;
-        // about to clear the current obstacle: start heading for the next gap
-        if (inside && after != null && (focus.x1 - (bx - rad)) / s < tau + 0.05) tgt = after;
+        boolean clearing = inside && after != null && (focus.x1 - (bx - rad)) / spd(focus, s) < tau + 0.05;
+        if (clearing) tgt = after;
+        double tE = tau + 0.5 * dtAvg; // a tap now lands on average half a frame later than the best moment
 
         double lowest = rad + A * 0.5 + 3, highest = pb - rad - A * 0.5 - 3;
         double target;
         if (tgt == null) target = 0.47 * pb;
         else {
+            // aim where the gap WILL be (cactus can move up and down)
+            double tArr = Math.max(0, (tgt.x0 - (bx + rad)) / spd(tgt, s));
+            double lead = (inside && tgt == focus) ? tau + 0.25 : Math.min(1.0, Math.max(tau + 0.25, tArr));
+            double center = (tgt.gapTop + tgt.gapBottom) * 0.5 + tgt.vcUse * lead;
             double half = tgt.gapSize * 0.5;
-            target = (tgt.gapTop + tgt.gapBottom) * 0.5 + P.aimBias * Math.max(0, half - rad);
+            target = center + P.aimBias * Math.max(0, half - rad);
+            // still inside the current gap but the next one is higher/lower: drift towards it, staying well inside this one
+            if (inside && after != null && tgt == focus) {
+                double cc = (focus.gapTop + focus.gapBottom) * 0.5 + focus.vcUse * (tau + 0.25);
+                double band = 0.8 * Math.max(0, focus.gapSize * 0.5 - rad - A * 0.5);
+                double nc = (after.gapTop + after.gapBottom) * 0.5 + after.vcUse * 0.5;
+                // only start once the previous pipe is nearly done: drift allowed in the second half of the overlap
+                double leftFrac = (focus.x1 - (bx - rad)) / Math.max(1.0, focus.x1 - focus.x0 + 2 * rad);
+                if (leftFrac < 0.97) target = Math.max(cc - band, Math.min(cc + band, nc));
+            }
         }
         target = Math.max(lowest, Math.min(highest, target));
 
         // limits the bird must respect around the time a flap would peak
         double limTop = rad, limBot = pb - rad;
         if (focus != null && focus.x1 > bx - rad) {
-            double tReach = (focus.x0 - (bx + rad)) / s;
-            if (tReach < tau + vj / g + 0.15) { limTop = focus.gapTop + rad; limBot = focus.gapBottom - rad; }
+            double tReach = (focus.x0 - (bx + rad)) / spd(focus, s);
+            if (tReach < tau + vj / g + 0.15) {
+                limTop = focus.gapTop + focus.vcUse * (tE + vj / g) + rad;
+                limBot = focus.gapBottom + focus.vcUse * (tE + 0.2) - rad;
+            }
         }
 
         snap = new Snap();
@@ -374,7 +427,6 @@ final class Brain {
         // a tap is still on its way to the game: wait for its effect
         if (t - lastTapT < tau + 2.5 * dtAvg + 0.03) return NONE;
 
-        double tE = tau + 0.5 * dtAvg; // a tap now lands on average half a frame later than the best moment
         double yE = birdY + vyFast * tE + 0.5 * g * tE * tE; // where the bird will be when a tap now takes effect
         boolean want = yE > target + A * 0.5 + (P.deadband - 0.2) * brad;
         boolean hitsTop = yE - A < limTop;
@@ -396,7 +448,7 @@ final class Brain {
         if (s == null || s.br <= 0) return "nosnap";
         Locale L = Locale.US;
         StringBuilder sb = new StringBuilder();
-        sb.append(String.format(L, "y %.2f vy %.2f br %.3f tap %.2fs pb %.2f g %.2f flap %.3f lag %.0f", s.y / h, s.vy / h, s.br / w, s.tapAge, pb / h, P.gFrac, P.apexFrac, P.latency * 1000));
+        sb.append(String.format(L, "y %.2f vy %.2f br %.3f tap %.2fs pb %.2f g %.2f flap %.3f lag %.0f lost %d/%.2fs", s.y / h, s.vy / h, s.br / w, s.tapAge, pb / h, P.gFrac, P.apexFrac, P.latency * 1000, lostFrames, lostMax));
         if (s.obs.isEmpty()) sb.append(" obs none");
         for (float[] o : s.obs) {
             sb.append(String.format(L, " [dx %.2f w %.2f gap %.2f-%.2f]", (o[0] - s.bx) / w, (o[1] - o[0]) / w, o[2] / h, o[3] / h));
