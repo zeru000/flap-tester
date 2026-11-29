@@ -2,9 +2,9 @@ package com.flaptester.bot;
 
 /** Everything the tester has learned. Lives only in this app's own storage. */
 final class Params {
-    double gFrac = 2.4;       // gravity in screen-heights / s^2 (learned live)
-    double apexFrac = 0.11;   // rise after one flap, fraction of screen height (learned live)
-    double latency = 0.10;    // seconds from tap decision to visible effect (learned live)
+    double gFrac = 1.04;      // gravity in screen-heights / s^2 (learned live)
+    double apexFrac = 0.086;  // rise after one flap, fraction of screen height (learned live)
+    double latency = 0.066;   // seconds from tap decision to visible effect (learned live)
     double latencyBias = 0.0; // extra reaction allowance learned from deaths
     double aimBias = 0.0;     // -1..1, positive = aim lower inside a gap
     double margin = 0.0;      // extra clearance, fraction of bird radius
