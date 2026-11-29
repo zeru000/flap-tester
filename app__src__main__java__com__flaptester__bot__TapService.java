@@ -49,13 +49,41 @@ public class TapService extends AccessibilityService {
         return super.onUnbind(intent);
     }
 
-    /** A short tap at absolute screen pixels. */
+    // tap statistics (written into the run log so lost / slow taps become visible)
+    static volatile int tapOk, tapCancelled, tapRetried, tapRejected, tapMaxLatMs;
+    static volatile long tapLatSumMs;
+
+    static String stats() {
+        int n = Math.max(1, tapOk);
+        return String.format(java.util.Locale.US, "ok=%d cancelled=%d retried=%d rejected=%d meanLatMs=%.1f maxLatMs=%d",
+                tapOk, tapCancelled, tapRetried, tapRejected, tapLatSumMs / (double) n, tapMaxLatMs);
+    }
+
+    /** A short tap at absolute screen pixels. A cancelled gesture is sent once more (it was not executed). */
     void tap(float x, float y) {
+        dispatch(x, y, System.nanoTime(), true);
+    }
+
+    private void dispatch(final float x, final float y, final long t0, final boolean retry) {
         Path path = new Path();
         path.moveTo(x, y);
         GestureDescription.StrokeDescription stroke = new GestureDescription.StrokeDescription(path, 0, 20);
         GestureDescription g = new GestureDescription.Builder().addStroke(stroke).build();
-        dispatchGesture(g, null, null);
+        boolean accepted = dispatchGesture(g, new GestureResultCallback() {
+            @Override
+            public void onCompleted(GestureDescription gd) {
+                int ms = (int) ((System.nanoTime() - t0) / 1000000L);
+                tapOk++; tapLatSumMs += ms; if (ms > tapMaxLatMs) tapMaxLatMs = ms;
+            }
+
+            @Override
+            public void onCancelled(GestureDescription gd) {
+                tapCancelled++;
+                long ms = (System.nanoTime() - t0) / 1000000L;
+                if (retry && ms < 90) { tapRetried++; dispatch(x, y, t0, false); }
+            }
+        }, main);
+        if (!accepted) tapRejected++;
     }
 
     void showOverlay(final String text, final int widthPx, final int heightPx, final int bottomOffsetPx) {
