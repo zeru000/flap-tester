@@ -125,7 +125,7 @@ public class CaptureService extends Service {
         ignore = new int[]{0, Math.round(oy1 - 0.06f * h), Math.round(0.5f * w), Math.round(oy1)};
 
         // v2: old saved settings were learned with a broken detector, so start fresh once
-        if (prefs.getInt("ver", 0) < 5) prefs.edit().remove("params").putInt("ver", 5).apply();
+        if (prefs.getInt("ver", 0) < 6) prefs.edit().remove("params").putInt("ver", 6).apply();
         Params p = Params.parse(prefs.getString("params", null));
         brain = new Brain(p, w, h, new Brain.Listener() {
             @Override
@@ -299,7 +299,7 @@ public class CaptureService extends Service {
             String line = String.format(Locale.US, "%tT,run %d,score %d,%s,%ds,speed %.2f w/s,%s,aim %+.2f,margin %.2f,lag %.0fms,%s",
                     System.currentTimeMillis(), attempt, score, cause, dur, brain.speedWps(),
                     brain.isDay ? "DAY" : "NIGHT", p.aimBias, p.margin, (p.latency + p.latencyBias) * 1000, brain.lastInfo)
-                    + "," + brain.lastTrace;
+                    + "," + brain.lastTrace + " TAPSTAT " + TapService.stats();
             FileWriter fw = new FileWriter(new File(getFilesDir(), "runs.csv"), true);
             fw.write(line + "\n");
             fw.close();
