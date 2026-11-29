@@ -4,12 +4,14 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
-import java.util.Random;
+import java.util.Locale;
 
 /**
  * Decision making + learning. Works only on what Vision saw on screen.
- * Learns online: gravity, flap strength, reaction delay, obstacle speed,
- * and after every death adjusts its aim / safety margins from what killed it.
+ *
+ * Control idea (simple on purpose): hold the bird around the centre of the gap it has to pass.
+ * Flap when the bird, predicted one tap-delay into the future, sits half a flap-height below that centre.
+ * Gravity, flap height and tap delay are measured live from the bird's own movement.
  */
 final class Brain {
     static final int NONE = 0, TAP = 1, RESTART = 2;
@@ -19,52 +21,46 @@ final class Brain {
     }
 
     private static final class Track {
-        float x0, x1, gapTop, gapBottom, gapSize, vGap;
+        float x0, x1, gapTop, gapBottom, gapSize;
         double vx;            // px/s (negative = moving left)
-        double lastT, firstT;
+        double lastT;
         int age;
-        boolean golden, scored;
+        boolean scored;
         float width = -1;
     }
 
     private static final class Snap {
         float y, vy, br, bx;
         double tapAge;
-        boolean chasingCoin;
         List<float[]> obs = new ArrayList<>(); // x0,x1,gapTop,gapBottom
     }
 
+    static boolean DEBUG = false;
     Params P;
-    private Params best;
-    private final double[] recent = new double[6];
-    private int recentN = 0;
-    private double bestAvg = -1;
     private final Listener listener;
-    private final Random rnd = new Random(7);
     private final int w, h;
     private float pb;
 
     // run state
     boolean running;
     private double dynSince = -1, staticSince = -1, lastBirdT = -1, lastRestartT = -10, lastTapT = -10, idleStart = -1;
-    private double runStart;
-    private int score, passes, coins;
+    private int score;
     private final List<Track> tracks = new ArrayList<>();
-    private List<Vision.Pickup> lastPickups = new ArrayList<>();
     private double speed = -1; // px/s leftwards (positive)
-    private double lastSpeedLog;
 
-    // bird kinematics
-    private final double[] bt = new double[16], by = new double[16];
+    // bird kinematics (fresh frames only)
+    private final double[] bt = new double[28], by = new double[28];
     private int bn = 0;
     private float bx = -1, brad = 20, birdY;
-    private double vy;
+    private double vy;      // smooth velocity (phase detection)
+    private double vyFast;  // 3-sample velocity (control): reacts to a flap within ~2 frames
     private double stillSince = -1;
+    private double dtAvg = 0.03; // average time between fresh frames
 
     // physics learning
-    private boolean measuring, latSet;
-    private double mTapT, mV0, mMinY, mYAtLat;
-    private final List<Double> inflight = new ArrayList<>();
+    private int phase = 0;                 // +1 falling, -1 rising, 0 unknown
+    private double turnT = -1, turnY, apexT = -1;
+    private boolean turnValid;
 
     // stats for display
     String lastCause = "-";
@@ -78,7 +74,6 @@ final class Brain {
 
     Brain(Params p, int w, int h, Listener l) {
         this.P = p;
-        this.best = p.copy();
         this.w = w;
         this.h = h;
         this.listener = l;
@@ -92,13 +87,12 @@ final class Brain {
         isDay = day;
         themeInit = true;
 
+        // a repeated (unchanged) frame carries no motion information, so it never feeds the bird or obstacle tracking
         if (r.birdFound) {
-            pushBird(t, r.bx, r.by);
             bx = r.bx; brad = r.br; birdY = r.by; lastBirdT = t;
+            if (!frameStatic) pushBird(t, r.by);
         }
-        // a repeated (unchanged) frame carries no motion information: do not let it drag the speed estimates to zero
         if (!frameStatic && running && r.birdFound) updateTracks(r, t);
-        lastPickups = r.pickups;
         obstaclesSeen = r.obstacles.size();
 
         if (!running) {
@@ -122,9 +116,12 @@ final class Brain {
         if (frameStatic) {
             if (staticSince < 0) staticSince = t;
             if (t - staticSince > 0.9) { endRun(t); return NONE; }
-        } else staticSince = -1;
+            return NONE;
+        }
+        staticSince = -1;
 
-        learnPhysics(t);
+        if (bn < 2) return NONE;
+        trackPhysics(t);
         return control(t, r);
     }
 
@@ -136,13 +133,11 @@ final class Brain {
     private void startRun(double t) {
         running = true;
         idleStart = -1;
-        runStart = t;
-        score = 0; passes = 0; coins = 0;
+        score = 0;
         tracks.clear();
-        inflight.clear();
-        measuring = false;
         stillSince = -1;
         bn = 0;
+        phase = 0; turnValid = false; turnT = -1; apexT = -1; vy = 0; vyFast = 0;
         if (speed < 0.3 * w || speed > 0.9 * w) speed = 0.49 * w; // typical cactus speed seen in your logs
         P.attempts++;
     }
@@ -161,23 +156,29 @@ final class Brain {
     }
 
     // ---------------------------------------------------------------
-    private void pushBird(double t, float x, float y) {
+    private void pushBird(double t, float y) {
         if (bn == bt.length) {
             System.arraycopy(bt, 1, bt, 0, bn - 1);
             System.arraycopy(by, 1, by, 0, bn - 1);
             bn--;
         }
+        if (bn > 0) { double d = t - bt[bn - 1]; if (d > 0.005 && d < 0.12) dtAvg += 0.1 * (d - dtAvg); }
         bt[bn] = t; by[bn] = y; bn++;
-        // velocity: least squares over the last <=5 samples within 0.18s
+        // velocity: least squares over the last <=6 samples within 0.2s
         int k = 0;
-        for (int i = bn - 1; i >= 0 && k < 5 && t - bt[i] <= 0.18; i--) k++;
-        if (k >= 2) {
+        for (int i = bn - 1; i >= 0 && k < 6 && t - bt[i] <= 0.2; i--) k++;
+        if (k >= 3) {
             double mt = 0, my = 0;
             for (int i = bn - k; i < bn; i++) { mt += bt[i]; my += by[i]; }
             mt /= k; my /= k;
             double num = 0, den = 0;
             for (int i = bn - k; i < bn; i++) { num += (bt[i] - mt) * (by[i] - my); den += (bt[i] - mt) * (bt[i] - mt); }
             if (den > 1e-9) vy = num / den;
+        }
+        if (bn >= 3) {
+            double mt3 = (bt[bn - 1] + bt[bn - 2] + bt[bn - 3]) / 3, my3 = (by[bn - 1] + by[bn - 2] + by[bn - 3]) / 3, n3 = 0, d3 = 0;
+            for (int i = bn - 3; i < bn; i++) { n3 += (bt[i] - mt3) * (by[i] - my3); d3 += (bt[i] - mt3) * (bt[i] - mt3); }
+            if (d3 > 1e-9) vyFast = n3 / d3;
         }
         if (bn >= 2 && Math.abs(by[bn - 1] - by[bn - 2]) < 1.0) {
             if (stillSince < 0) stillSince = t;
@@ -210,23 +211,17 @@ final class Brain {
                 if (dt > 0.004) {
                     double v = (o.x0 - tr.x0) / dt;
                     if (!truncRight && o.x0 > 1) tr.vx = tr.age < 2 ? v : tr.vx * 0.65 + v * 0.35;
-                    float gc = o.gapCenter(), pgc = (tr.gapTop + tr.gapBottom) * 0.5f;
-                    float vg = (float) ((gc - pgc) / dt);
-                    tr.vGap = tr.age < 2 ? 0 : tr.vGap * 0.7f + vg * 0.3f;
                 }
                 tr.age++;
             } else {
                 tr = new Track();
-                tr.firstT = t;
-                tr.vx = -(speed > 0 ? speed : 0.3 * w);
+                tr.vx = -(speed > 0 ? speed : 0.49 * w);
                 tracks.add(tr);
-                obstacles++;
             }
             tr.x0 = o.x0;
             if (!truncRight) { tr.x1 = o.x1; tr.width = o.x1 - o.x0; }
-            else tr.x1 = o.x0 + (tr.width > 0 ? tr.width : 0.24f * w);
-            tr.gapTop = o.gapTop; tr.gapBottom = o.gapBottom; tr.gapSize = o.gapSize();
-            if (o.golden) tr.golden = true;
+            else tr.x1 = o.x0 + (tr.width > 0 ? tr.width : 0.26f * w);
+            tr.gapTop = o.gapTop; tr.gapBottom = o.gapBottom; tr.gapSize = o.gapBottom - o.gapTop;
             tr.lastT = t;
         }
         // drop stale tracks
@@ -234,268 +229,174 @@ final class Brain {
             Track tr = tracks.get(i);
             if (t - tr.lastT > 0.35 || tr.x1 < -10) tracks.remove(i);
         }
-        // speed from median of established tracks
+        // speed from median of established tracks (junk readings ignored)
         List<Double> vs = new ArrayList<>();
         for (Track tr : tracks) if (tr.age >= 3 && tr.vx < -1 && t - tr.lastT < 0.1) vs.add(-tr.vx);
         if (!vs.isEmpty()) {
             Collections.sort(vs);
             double med = vs.get(vs.size() / 2);
-            if (med < 0.3 * w || med > 0.9 * w) { /* junk reading: ignore */ }
-            else if (speed < 0) speed = med;
-            else {
-                double a = Math.abs(med - speed) > 0.15 * speed ? 0.3 : 0.1; // react quickly to speed changes
-                speed += a * (med - speed);
+            if (med >= 0.3 * w && med <= 0.9 * w) {
+                if (speed < 0) speed = med;
+                else speed += (Math.abs(med - speed) > 0.15 * speed ? 0.3 : 0.1) * (med - speed);
             }
         }
-        // scoring (estimate of the game score from what we see)
-        if (running && bx > 0) {
+        // scoring estimate: an obstacle counts once the bird has fully passed it
+        if (bx > 0) {
             for (Track tr : tracks) {
                 if (!tr.scored && tr.age >= 2 && tr.x1 < bx - brad) {
-                    tr.scored = true; passes++;
-                    score += tr.golden ? 20 : 10;
-                }
-            }
-            // emoji collected: it was beside the bird last frame and is now gone
-            for (Vision.Pickup p : lastPickups) {
-                if (Math.abs(p.x - bx) < brad + p.r + 6 && Math.abs(p.y - birdY) < brad + p.r + 6) {
-                    boolean still = false;
-                    for (Vision.Pickup q : r.pickups) if (Math.hypot(q.x - p.x, q.y - p.y) < p.r) still = true;
-                    if (!still) { coins++; } // coins are NOT added to score: too many false alarms
+                    tr.scored = true;
+                    score += 10;
                 }
             }
         }
     }
-    private int obstacles; // total tracked, for info
 
     // ---------------------------------------------------------------
     private double gPx() { return P.gFrac * h; }
-    private double vJ() { return Math.sqrt(2 * gPx() * P.apexFrac * h); }
-    private double tau() { return P.latency + P.latencyBias; }
+    private double apexPx() { return P.apexFrac * h; }
+    private double tau() { return P.latency; }
 
-    private void learnPhysics(double t) {
-        if (bn < 3) return;
-        double t0 = bt[bn - 3], t1 = bt[bn - 2], t2 = bt[bn - 1];
-        double d1 = t1 - t0, d2 = t2 - t1;
-        boolean freefall = t2 - lastTapT > tau() + 0.40;
-        if (freefall && vy > 0 && d1 > 0.012 && d1 < 0.07 && Math.abs(d1 - d2) < 0.006) {
-            double a = ((by[bn - 1] - by[bn - 2]) / d2 - (by[bn - 2] - by[bn - 3]) / d1) / ((d1 + d2) * 0.5);
-            double gs = a / h;
-            if (gs > 0.3 && gs < 12 && gs < 3 * P.gFrac && gs > P.gFrac / 3) P.gFrac += 0.02 * (gs - P.gFrac);
-        }
-        if (measuring) {
-            double y = by[bn - 1], dt = t2 - t1;
-            if (y < mMinY) mMinY = y;
-            double vInst = dt > 1e-4 ? (by[bn - 1] - by[bn - 2]) / dt : 0;
-            if (!latSet && vInst < -0.35 * vJ()) {
-                latSet = true;
-                double lat = t2 - mTapT - 0.5 * dt;
-                if (lat > 0.02 && lat < 0.4) P.latency += 0.2 * (lat - P.latency);
-                mYAtLat = y; mMinY = y;
-            }
-            boolean done = (latSet && vy > 0.15 * vJ()) || t2 - mTapT > 0.8;
-            if (done) {
-                if (latSet) {
-                    double rise = mYAtLat - mMinY + vJ() * 0.5 * dt;
-                    double f = rise / h;
-                    if (f > 0.02 && f < 0.4) P.apexFrac += 0.25 * (f - P.apexFrac);
+    /**
+     * Learns from the bird's own motion:
+     *  - tap delay: time from our tap to the moment the bird turns from falling to rising
+     *  - flap height: the drop from that turning point up to the next top
+     *  - gravity: parabola fitted to a free fall (done when we tap, see fitGravity)
+     */
+    private void trackPhysics(double t) {
+        double vj = Math.sqrt(2 * gPx() * apexPx());
+        double thr = 0.15 * vj;
+        if (phase >= 0 && vy < -thr) {
+            if (phase == 1) { // falling -> rising: a flap just took effect
+                int best = Math.max(0, bn - 8);
+                for (int i = best; i < bn; i++) if (by[i] > by[best]) best = i;
+                turnT = bt[best]; turnY = by[best];
+                // the real turning point lies somewhere between the last falling frame and the first rising one:
+                // take the middle (the bird keeps sinking until then)
+                if (best + 1 < bn && best >= 1) {
+                    double dtf = bt[best + 1] - bt[best];
+                    double vFall = (by[best] - by[best - 1]) / Math.max(1e-3, bt[best] - bt[best - 1]);
+                    if (dtf > 0 && dtf < 0.15 && vFall > 0) { turnT += 0.5 * dtf; turnY += vFall * 0.5 * dtf; }
                 }
-                measuring = false;
+                double d = turnT - lastTapT;
+                turnValid = d > 0.02 && d < 0.40;
+                if (turnValid) P.latency += 0.25 * (d - P.latency);
             }
+            phase = -1;
+        } else if (phase <= 0 && vy > thr) {
+            if (phase == -1) { // rising -> falling: top of the flap reached
+                int best = Math.max(0, bn - 8);
+                for (int i = best; i < bn; i++) if (by[i] < by[best]) best = i;
+                apexT = bt[best];
+                if (turnValid && lastTapT < turnT) {
+                    double rise = (turnY - by[best]) / h;
+                    if (rise > 0.03 && rise < 0.40) P.apexFrac += 0.3 * (rise - P.apexFrac);
+                }
+                turnValid = false;
+            }
+            phase = 1;
+        } else if (phase == 0) {
+            phase = vy > 0 ? 1 : -1;
         }
+        P.clamp();
+    }
+
+    /** Parabola fit over the free fall since the last top; called just before we flap again. */
+    private void fitGravity() {
+        if (phase != 1 || apexT < 0) return;
+        int n = 0;
+        double mt = 0;
+        for (int i = 0; i < bn; i++) if (bt[i] >= apexT && bt[i] > lastTapT) { n++; mt += bt[i]; }
+        if (n < 8) return;
+        mt /= n;
+        double s0 = 0, s1 = 0, s2 = 0, s3 = 0, s4 = 0, y0 = 0, y1 = 0, y2 = 0;
+        double tmin = 1e9, tmax = -1e9;
+        for (int i = 0; i < bn; i++) {
+            if (!(bt[i] >= apexT && bt[i] > lastTapT)) continue;
+            double u = bt[i] - mt, y = by[i];
+            tmin = Math.min(tmin, bt[i]); tmax = Math.max(tmax, bt[i]);
+            s0 += 1; s1 += u; s2 += u * u; s3 += u * u * u; s4 += u * u * u * u;
+            y0 += y; y1 += u * y; y2 += u * u * y;
+        }
+        if (tmax - tmin < 0.2) return;
+        // solve [s0 s1 s2; s1 s2 s3; s2 s3 s4] * [a0 a1 a2]^T = [y0 y1 y2]^T (Cramer)
+        double det = s0 * (s2 * s4 - s3 * s3) - s1 * (s1 * s4 - s3 * s2) + s2 * (s1 * s3 - s2 * s2);
+        if (Math.abs(det) < 1e-12) return;
+        double a2 = (s0 * (s2 * y2 - y1 * s3) - s1 * (s1 * y2 - y1 * s2) + y0 * (s1 * s3 - s2 * s2)) / det;
+        double gs = 2 * a2 / h;
+        if (gs > 0.35 * P.gFrac && gs < 3.0 * P.gFrac) P.gFrac += 0.3 * (gs - P.gFrac);
         P.clamp();
     }
 
     // ---------------------------------------------------------------
     private int control(double t, Vision.Result r) {
-        final double dt = 1.0 / 60.0;
-        final int N = 78;
-        double s = speed > 5 ? speed : 0.30 * w;
-        double g = gPx(), vj = vJ(), tau = tau();
-        float brEff = (float) (brad * (0.92 + P.margin));
+        double s = speed > 5 ? speed : 0.49 * w;
+        double g = gPx(), A = apexPx(), tau = tau();
+        double vj = Math.sqrt(2 * g * A);
+        double rad = brad * (1.08 + Math.min(0.15, P.margin));
 
-        // upcoming obstacles, nearest first
+        // upcoming obstacles, nearest first (an obstacle counts until the bird has fully passed it)
         List<Track> up = new ArrayList<>();
-        for (Track tr : tracks) if (tr.x1 + brad > bx - brad && t - tr.lastT < 0.2) up.add(tr);
+        for (Track tr : tracks) if (tr.x1 > bx - rad && t - tr.lastT < 0.2 && tr.gapSize > 0.15 * h && tr.gapSize < 0.45 * h) up.add(tr);
         Collections.sort(up, new Comparator<Track>() {
             public int compare(Track a, Track b) { return Float.compare(a.x0, b.x0); }
         });
+        Track focus = up.size() > 0 ? up.get(0) : null;
+        Track after = up.size() > 1 ? up.get(1) : null;
+        boolean inside = focus != null && focus.x0 < bx + rad;
+        Track tgt = focus;
+        // about to clear the current obstacle: start heading for the next gap
+        if (inside && after != null && (focus.x1 - (bx - rad)) / s < tau + 0.05) tgt = after;
 
-        float lo0 = brad + 0.012f * h, hi0 = pb - brad - 0.012f * h;
-        double[] lo = new double[N], hi = new double[N], aim = new double[N];
-        boolean[] coinWin = new boolean[N];
-        int[] winIdx = new int[N];
-        for (int k = 0; k < N; k++) {
-            double tk = k * dt;
-            double l = lo0, hh = hi0;
-            int active = -1;
-            for (int i = 0; i < up.size(); i++) {
-                Track o = up.get(i);
-                double ti = (o.x0 - bx - brEff) / s, to = (o.x1 - bx + brEff) / s;
-                // use gap as it will be at the moment the bird is inside
-                double tt = Math.min(Math.max(tk, ti), to);
-                double gc = (o.gapTop + o.gapBottom) * 0.5 + dampVel(o.vGap, h) * tt;
-                double half = o.gapSize * 0.5;
-                gc = Math.max(half, Math.min(pb - half, gc));
-                if (tk >= ti - 0.02 && tk <= to + 0.02) {
-                    l = Math.max(l, gc - half + brEff);
-                    hh = Math.min(hh, gc + half - brEff);
-                    active = i;
-                }
-            }
-            lo[k] = l; hi[k] = hh; winIdx[k] = active;
-            double a;
-            if (active >= 0) {
-                Track o = up.get(active);
-                double ti2 = Math.min(Math.max(tk, (o.x0 - bx - brEff) / s), (o.x1 - bx + brEff) / s);
-                double gc = (o.gapTop + o.gapBottom) * 0.5 + dampVel(o.vGap, h) * ti2;
-                double half = o.gapSize * 0.5;
-                gc = Math.max(half, Math.min(pb - half, gc));
-                a = gc + P.aimBias * Math.max(0, (hh - l) * 0.5);
-            } else {
-                // pre-position for the next gap
-                Track nxt = null; double nti = 1e9;
-                for (Track o : up) {
-                    double ti = (o.x0 - bx - brEff) / s;
-                    if (ti > tk && ti < nti) { nti = ti; nxt = o; }
-                }
-                if (nxt != null && nti - tk < 0.9) {
-                    double gc = (nxt.gapTop + nxt.gapBottom) * 0.5 + dampVel(nxt.vGap, h) * Math.min(nti, 0.8);
-                    double half = nxt.gapSize * 0.5;
-                    gc = Math.max(half, Math.min(pb - half, gc));
-                    a = gc + P.aimBias * Math.max(0, (half - brEff) * 0.5);
-                } else a = (lo0 + hi0) * 0.5;
-            }
-            aim[k] = a;
+        double lowest = rad + A * 0.5 + 3, highest = pb - rad - A * 0.5 - 3;
+        double target;
+        if (tgt == null) target = 0.47 * pb;
+        else {
+            double half = tgt.gapSize * 0.5;
+            target = (tgt.gapTop + tgt.gapBottom) * 0.5 + P.aimBias * Math.max(0, half - rad);
         }
-        // emoji: build a second aim track that detours through the coin, used only if it stays safe
-        double[] aimCoin = aim.clone();
-        boolean anyCoin = false;
-        for (Vision.Pickup p : r.pickups) {
-            double tc = (p.x - bx) / s;
-            if (tc < 0.05 || tc > 1.0) continue;
-            int kc = (int) Math.round(tc / dt);
-            if (kc >= N) continue;
-            if (p.y >= lo[kc] + 0.4 * brad && p.y <= hi[kc] - 0.4 * brad) {
-                for (int k = Math.max(0, kc - 7); k <= Math.min(N - 1, kc + 7); k++) {
-                    aimCoin[k] = (1 - P.coinGreed) * aimCoin[k] + P.coinGreed * p.y;
-                    coinWin[k] = true;
-                }
-                anyCoin = true;
-            }
+        target = Math.max(lowest, Math.min(highest, target));
+
+        // limits the bird must respect around the time a flap would peak
+        double limTop = rad, limBot = pb - rad;
+        if (focus != null && focus.x1 > bx - rad) {
+            double tReach = (focus.x0 - (bx + rad)) / s;
+            if (tReach < tau + vj / g + 0.15) { limTop = focus.gapTop + rad; limBot = focus.gapBottom - rad; }
         }
 
-        // pending taps still in flight
-        List<Double> pend = new ArrayList<>();
-        for (int i = inflight.size() - 1; i >= 0; i--) {
-            double eff = inflight.get(i) - t;
-            if (eff <= -0.02) inflight.remove(i); else pend.add(Math.max(0, eff));
-        }
-
-        double db = 0.5 * P.apexFrac * h + (P.deadband - 0.20) * brad;
-        double earliest = Math.max(0, P.cooldown - (t - lastTapT));
-        boolean canFlap = earliest <= 1e-9;
-
-        double[] plain = decide(aim, canFlap, pend, tau, g, vj, lo, hi, N, dt, db, t);
-        double[] chosen = plain;
-        if (anyCoin) {
-            double[] withCoin = decide(aimCoin, canFlap, pend, tau, g, vj, lo, hi, N, dt, db, t);
-            // take the detour only when it keeps nearly as much clearance as the plain path
-            if (withCoin[1] >= 0.30 && withCoin[1] >= plain[1] - 0.15) chosen = withCoin;
-            else java.util.Arrays.fill(coinWin, false);
-        }
-        boolean flapNow = chosen[0] > 0.5;
-
-        // snapshot for cause-of-death analysis
         snap = new Snap();
-        snap.y = birdY; snap.vy = (float) vy; snap.br = brad; snap.bx = bx;
-        snap.tapAge = t - lastTapT; snap.chasingCoin = coinWin[Math.min(N - 1, 6)];
+        snap.y = birdY; snap.vy = (float) vyFast; snap.br = brad; snap.bx = bx;
+        snap.tapAge = t - lastTapT;
         for (Track o : up) { if (snap.obs.size() < 3) snap.obs.add(new float[]{o.x0, o.x1, o.gapTop, o.gapBottom}); }
 
-        boolean starter = stillSince >= 0 && t - stillSince > 0.8 && t - lastTapT > 0.8;
-        if (flapNow || starter) {
-            registerTap(t);
-            return TAP;
-        }
+        boolean starter = stillSince >= 0 && t - stillSince > 0.7 && t - lastTapT > 0.7;
+        if (starter) { registerTap(t); return TAP; }
+
+        // a tap is still on its way to the game: wait for its effect
+        if (t - lastTapT < tau + 2.5 * dtAvg + 0.03) return NONE;
+
+        double tE = tau + 0.5 * dtAvg; // a tap now lands on average half a frame later than the best moment
+        double yE = birdY + vyFast * tE + 0.5 * g * tE * tE; // where the bird will be when a tap now takes effect
+        boolean want = yE > target + A * 0.5 + (P.deadband - 0.2) * brad;
+        boolean hitsTop = yE - A < limTop;
+        boolean emergency = yE > limBot - 0.3 * rad;
+        if (want && (!hitsTop || emergency)) {
+            if (DEBUG) System.out.printf("   TAP t=%.2f y=%.0f vy=%.0f yE=%.0f target=%.0f A=%.0f limTop=%.0f limBot=%.0f hitsTop=%b emerg=%b focus=%s after=%b%n", t, birdY, vy, yE, target, A, limTop, limBot, hitsTop, emergency, focus == null ? "-" : (int) focus.gapTop + "-" + (int) focus.gapBottom + "@" + (int) focus.x0, tgt == after);
+            registerTap(t); return TAP; }
         return NONE;
     }
 
-    private static double dampVel(float v, int h) {
-        double d = v * 0.8;
-        double cap = 0.35 * h; // px/s
-        return Math.max(-cap, Math.min(cap, d));
-    }
-
     private void registerTap(double t) {
-        boolean recent = t - lastTapT < 0.42;
+        fitGravity();
         lastTapT = t;
-        inflight.add(t + tau());
-        if (recent) measuring = false;
-        else {
-            measuring = true; latSet = false;
-            mTapT = t; mV0 = vy; mMinY = birdY; mYAtLat = birdY;
-        }
-    }
-
-    /** Threshold rule (flap when the bird would sink half an apex below the aim), vetoed only when a look-ahead predicts a crash. */
-    private double[] decide(double[] aim, boolean canFlap, List<Double> pend, double tau, double g, double vj,
-                            double[] lo, double[] hi, int N, double dt, double db, double now) {
-        // what the plain rule would do right now
-        double yp = birdY + vy * tau + 0.5 * g * tau * tau;
-        for (double e : pend) if (e < tau) { double dtau = tau - e; yp = Math.min(yp, birdY - vj * dtau + 0.5 * g * dtau * dtau + (vy + g * e) * 0); }
-        int ka = Math.min(N - 1, (int) Math.round(tau / dt));
-        boolean rule = canFlap && yp > aim[ka] + db && vy > -0.35 * vj && pend.isEmpty();
-        double base = rollout(rule ? 0 : -1, birdY, vy, pend, tau, g, vj, lo, hi, aim, N, dt, db, now);
-        boolean flap = rule;
-        double score = base;
-        if (canFlap) {
-            double alt = rollout(rule ? -1 : 0, birdY, vy, pend, tau, g, vj, lo, hi, aim, N, dt, db, now);
-            if (alt > base + 0.25 || (base < 0 && alt > base)) { flap = !rule; score = alt; }
-        }
-        return new double[]{flap ? 1 : 0, score};
-    }
-
-    /** Simulate: wait d steps, flap, then follow the greedy aim-following policy. */
-    private double rollout(int d, double y0, double v0, List<Double> pend, double tau, double g, double vj,
-                           double[] lo, double[] hi, double[] aim, int N, double dt, double db, double now) {
-        double y = y0, v = v0;
-        double[] eff = new double[48];
-        int ne = 0;
-        for (double e : pend) if (ne < 20) eff[ne++] = e;
-        double lastTap = -1;
-        double sinceReal = now - lastTapT;
-        double minSlack = 1e9, drift = 0;
-        for (int k = 0; k < N; k++) {
-            double t = k * dt;
-            if (k == d) { eff[ne++] = t + tau; lastTap = t; }
-            for (int i = 0; i < ne; i++) {
-                if (eff[i] >= t - 1e-9 && eff[i] < t + dt - 1e-9) v = -vj;
-            }
-            if (k != d && ne < 44) {
-                double sinceTap = lastTap >= 0 ? t - lastTap : sinceReal + t;
-                if (sinceTap >= P.cooldown) {
-                    double yp = y + v * tau + 0.5 * g * tau * tau;
-                    int ka = Math.min(N - 1, k + (int) Math.round(tau / dt));
-                    if (yp > aim[ka] + db && v > -0.35 * vj) { eff[ne++] = t + tau; lastTap = t; }
-                }
-            }
-            v += g * dt;
-            y += v * dt;
-            double slack = Math.min(y - lo[k], hi[k] - y);
-            if (slack < 0) return -1000.0 + t * 100.0 + slack * 0.01;
-            if (slack < minSlack) minSlack = slack;
-            drift += Math.abs(y - aim[k]);
-        }
-        double br = Math.max(1.0, brad);
-        return Math.min(minSlack / br, 2.0) - 0.05 * (drift / N) / br;
     }
 
     // ===================================================================
     private String describeDeath() {
         Snap s = snap;
         if (s == null || s.br <= 0) return "nosnap";
-        java.util.Locale L = java.util.Locale.US;
+        Locale L = Locale.US;
         StringBuilder sb = new StringBuilder();
-        sb.append(String.format(L, "y %.2f vy %.2f br %.3f tap %.2fs pb %.2f", s.y / h, s.vy / h, s.br / w, s.tapAge, pb / h));
+        sb.append(String.format(L, "y %.2f vy %.2f br %.3f tap %.2fs pb %.2f g %.2f flap %.3f lag %.0f", s.y / h, s.vy / h, s.br / w, s.tapAge, pb / h, P.gFrac, P.apexFrac, P.latency * 1000));
         if (s.obs.isEmpty()) sb.append(" obs none");
         for (float[] o : s.obs) {
             sb.append(String.format(L, " [dx %.2f w %.2f gap %.2f-%.2f]", (o[0] - s.bx) / w, (o[1] - o[0]) / w, o[2] / h, o[3] / h));
@@ -517,51 +418,15 @@ final class Brain {
         if (hit == null) return "UNKNOWN";
         float dTop = (y - br) - hit[2];
         float dBot = hit[3] - (y + br);
-        boolean narrow = (hit[3] - hit[2]) < 3.2f * 2 * br;
-        String c = dTop < dBot ? "TOP_PIPE" : "BOTTOM_PIPE";
-        return narrow ? c + "_NARROW" : c;
+        return dTop < dBot ? "TOP_PIPE" : "BOTTOM_PIPE";
     }
 
     private void learnFromDeath(String cause) {
-        double lr = 0.4 * Math.max(0.25, 1.0 / (1.0 + 0.04 * P.attempts));
-        // keep best-known settings; sometimes fall back to them after a clearly worse run
-        // judge settings by the AVERAGE of the last 6 runs, so one lucky run cannot lock the learning
         if (score > P.bestScore) P.bestScore = score;
-        recent[recentN % recent.length] = score;
-        recentN++;
-        if (recentN >= recent.length) {
-            double avg = 0;
-            for (double v : recent) avg += v;
-            avg /= recent.length;
-            if (avg >= bestAvg) {
-                bestAvg = avg;
-                best = P.copy();
-            } else if (avg < 0.6 * bestAvg && rnd.nextDouble() < 0.4) {
-                Params b = best.copy();
-                b.attempts = P.attempts; b.bestScore = P.bestScore;
-                b.gFrac = P.gFrac; b.apexFrac = P.apexFrac; b.latency = P.latency; // physics always stays fresh
-                P = b;
-                recentN = 0; bestAvg = -1; // judge the restored settings fresh
-            }
-        }
-        boolean narrow = cause.endsWith("_NARROW");
-        String c = narrow ? cause.substring(0, cause.length() - 7) : cause;
-        double tapAge = snap != null ? snap.tapAge : 1;
-        if (c.equals("TOP_PIPE")) {
-            P.aimBias += 0.08 * lr; P.margin += (narrow ? 0.02 : 0.03) * lr;
-            if (tapAge < 0.18) { P.deadband += 0.05 * lr; P.cooldown += 0.01 * lr; }
-        } else if (c.equals("BOTTOM_PIPE")) {
-            P.aimBias -= 0.08 * lr; P.margin += (narrow ? 0.02 : 0.03) * lr;
-            P.latencyBias += 0.008 * lr; P.deadband -= 0.02 * lr;
-        } else if (c.equals("CEILING")) {
-            P.aimBias += 0.05 * lr; P.deadband += 0.05 * lr;
-        } else if (c.equals("FLOOR")) {
-            P.aimBias -= 0.05 * lr; P.latencyBias += 0.006 * lr; P.deadband -= 0.03 * lr;
-        } else {
-            // UNKNOWN death: nothing reliable to learn from
-        }
-        if (snap != null && snap.chasingCoin) P.coinGreed -= 0.15 * lr;
-        P.margin -= 0.004; // slow relax so safety margins do not only grow
+        double lr = 0.5 * Math.max(0.25, 1.0 / (1.0 + 0.04 * P.attempts));
+        if (cause.equals("TOP_PIPE") || cause.equals("CEILING")) { P.aimBias += 0.05 * lr; P.margin += 0.01 * lr; }
+        else if (cause.equals("BOTTOM_PIPE") || cause.equals("FLOOR")) { P.aimBias -= 0.05 * lr; P.margin += 0.01 * lr; }
+        P.margin -= 0.002; // slow relax so safety margins do not only grow
         P.clamp();
     }
 
@@ -571,7 +436,7 @@ final class Brain {
         return (running ? "RUN " : "WAIT ") + (isDay ? "DAY" : "NIGHT") + "\n"
                 + "score~" + score + " best~" + (int) P.bestScore + " tries " + P.attempts + "\n"
                 + String.format("speed %.2f w/s  obs %d", sp, obstaclesSeen) + "\n"
-                + String.format("g %.2f  flap %.2f  lag %.0fms", P.gFrac, P.apexFrac, (P.latency + P.latencyBias) * 1000) + "\n"
+                + String.format("g %.2f  flap %.2f  lag %.0fms", P.gFrac, P.apexFrac, P.latency * 1000) + "\n"
                 + String.format("aim %+.2f  margin %.2f", P.aimBias, P.margin) + "\n"
                 + "last: " + lastCause + " (" + lastScore + ")";
     }
