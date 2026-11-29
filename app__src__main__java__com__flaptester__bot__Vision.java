@@ -299,7 +299,7 @@ final class Vision {
                 if (((p >> 16) & 255) > 225 && ((p >> 8) & 255) > 225 && (p & 255) > 215) white++;
             }
         }
-        if (white < area * 0.10f) return;
+        if (white < area * 0.06f) return;
         int xl = -1;
         for (int y = Math.round(cy - 0.35f * r); y <= Math.round(cy + 0.35f * r); y++) {
             if (y < 0 || y >= pb) continue;
