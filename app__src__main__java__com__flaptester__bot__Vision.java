@@ -35,7 +35,8 @@ final class Vision {
     // ---- tunables (fractions of capture width unless noted) ----
     static final float CAP_H_PER_BODY_W = 0.50f;  // cap height below the green body / body width (measured)
     static final float CAP_OVERHANG = 0.14f;      // cap overhang per side / body width (measured)
-    static final float GAP_FRAC = 0.285f;         // gap height / screen height (same in every screenshot)
+    static final float GAP_FRAC = 0.26f;          // typical gap height / screen height (really varies 0.23-0.33)
+    static final float CAP_H_FRAC_W = 0.092f;     // cap height / screen WIDTH (measured on 5 real screenshots: 110 px of 1201)
     static final float HUD_FRAC = 0.105f;         // score / buttons live above this line: ignore for cactus
     static final float BIRD_X = 0.25f;            // bird centre x / width (fixed in this game)
 
@@ -241,7 +242,7 @@ final class Vision {
 
         Obstacle o = new Obstacle();
         float bodyW = Math.min(width, 0.20f * w);
-        float capH = CAP_H_PER_BODY_W * bodyW;
+        float capH = CAP_H_FRAC_W * w;
         float over = CAP_OVERHANG * bodyW;
         o.x0 = x0 - over;
         o.x1 = x1 + over;
@@ -250,7 +251,8 @@ final class Vision {
         float gTop = hasTop ? medTop + capH : -1;
         float gBot = hasBot ? (pb - medBot) - capH : -1;
         float prior = GAP_FRAC * h;
-        boolean consistent = hasTop && hasBot && (gBot - gTop) > 0.8f * prior && (gBot - gTop) < 1.25f * prior;
+        // gaps are 0.23-0.33 h in the real game: accept anything plausible, only fall back when one edge is missing/garbage
+        boolean consistent = hasTop && hasBot && (gBot - gTop) > 0.17f * h && (gBot - gTop) < 0.42f * h;
         if (!consistent) {
             // the gap is the same size every time: trust the edge that is easier to see (bottom) and derive the other
             if (hasBot) gTop = gBot - prior;
