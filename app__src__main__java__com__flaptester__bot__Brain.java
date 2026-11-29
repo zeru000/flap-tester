@@ -462,6 +462,7 @@ final class Brain {
         double s = speed > 5 ? speed : 0.49 * w;
         double g = gPx(), A = apexPx(), tau = tau();
         double vj = Math.sqrt(2 * g * A);
+        P.aimBias = 0; // fixed: centre of the gap
         double rad = brad * (1.08 + Math.min(0.15, P.margin));
 
         // upcoming obstacles, nearest first (an obstacle counts until the bird has fully passed it)
@@ -726,8 +727,8 @@ final class Brain {
     private void learnFromDeath(String cause) {
         if (score > P.bestScore) P.bestScore = score;
         double lr = 0.5 * Math.max(0.25, 1.0 / (1.0 + 0.04 * P.attempts));
-        if (cause.equals("TOP_PIPE") || cause.equals("CEILING")) { P.aimBias += 0.02 * lr; P.margin += 0.01 * lr; }
-        else if (cause.equals("BOTTOM_PIPE") || cause.equals("FLOOR")) { P.aimBias -= 0.02 * lr; P.margin += 0.01 * lr; }
+        if (cause.equals("TOP_PIPE") || cause.equals("CEILING")) { P.margin += 0.01 * lr; }  // aim learning removed: in real logs it drifted to -0.24 and made runs worse
+        else if (cause.equals("BOTTOM_PIPE") || cause.equals("FLOOR")) { P.margin += 0.01 * lr; }
         P.margin -= 0.002; // slow relax so safety margins do not only grow
         P.clamp();
     }
