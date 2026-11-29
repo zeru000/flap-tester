@@ -33,8 +33,11 @@ final class Vision {
     }
 
     // ---- tunables (fractions of capture width unless noted) ----
-    static final float CAP_H_PER_BODY_W = 0.476f; // cap height / pipe body width
-    static final float CAP_OVERHANG = 0.12f;      // cap overhang per side / pipe body width
+    static final float CAP_H_PER_BODY_W = 0.50f;  // cap height below the green body / body width (measured)
+    static final float CAP_OVERHANG = 0.14f;      // cap overhang per side / body width (measured)
+    static final float GAP_FRAC = 0.285f;         // gap height / screen height (same in every screenshot)
+    static final float HUD_FRAC = 0.105f;         // score / buttons live above this line: ignore for cactus
+    static final float BIRD_X = 0.25f;            // bird centre x / width (fixed in this game)
 
     static boolean DEBUG = false;
     private int w, h;
@@ -106,7 +109,7 @@ final class Vision {
                 } else if (isGreen(r, g, b)) {
                     c = 1;
                 } else if (isGold(r, g, b)) {
-                    c = 1; goldFlag[row + x] = 1;
+                    c = 4; // golden cap: not part of the green body
                 } else if (isFire(r, g, b)) {
                     c = 2;
                 } else if (isYellow(r, g, b)) {
@@ -119,7 +122,7 @@ final class Vision {
         res.brightness = lumN > 0 ? (float) lumSum / lumN : 0;
 
         // ---- column runs anchored to top / bottom ----
-        int tol = Math.max(3, h / 190);
+        int tol = Math.max(4, h / 64);
         for (int x = 0; x < w; x++) {
             topRun[x] = runFromTop(x, pb, tol);
             botRun[x] = runFromBottom(x, pb, tol);
@@ -144,7 +147,7 @@ final class Vision {
             res.obstacles.add(buildObstacle(start, end, pb, minRun, touchesEdge));
         }
 
-        findBlobs(res, w, h, lastBx, lastBy);
+        findBird(res, rgb, w, h, pb);
         findPlayAgain(rgb, res, pb);
         return res;
     }
@@ -198,7 +201,8 @@ final class Vision {
 
     private int runFromTop(int x, int pb, int tol) {
         int last = -1, miss = 0;
-        for (int y = 0; y < pb; y++) {
+        int hud = (int) (HUD_FRAC * h);
+        for (int y = hud; y < pb; y++) {
             byte c = cls[y * w + x];
             if (c == 1) { last = y; miss = 0; }
             else if (c == 9) { /* unknown: neither extends nor breaks */ }
@@ -224,93 +228,89 @@ final class Vision {
         if (b < a) { a = x0; b = x1; }
         int n = b - a + 1;
         int[] t = new int[n], bt = new int[n];
-        for (int i = 0; i < n; i++) { t[i] = topRun[a + i]; bt[i] = botRun[a + i]; }
-        Arrays.sort(t); Arrays.sort(bt);
-        int medTop = t[n / 2], medBot = bt[n / 2];
+        int nt = 0, nb = 0;
+        for (int i = 0; i < n; i++) {
+            int tr = topRun[a + i], br = botRun[a + i];
+            if (tr >= minRun) t[nt++] = tr;
+            if (br >= minRun) bt[nb++] = br;
+        }
+        boolean hasTop = nt >= n * 0.4f, hasBot = nb >= n * 0.4f;
+        float medTop = 0, medBot = 0;
+        if (hasTop) { Arrays.sort(t, 0, nt); medTop = t[nt / 2]; }
+        if (hasBot) { Arrays.sort(bt, 0, nb); medBot = bt[nb / 2]; }
 
         Obstacle o = new Obstacle();
-        float bodyW = width;
+        float bodyW = Math.min(width, 0.20f * w);
         float capH = CAP_H_PER_BODY_W * bodyW;
         float over = CAP_OVERHANG * bodyW;
         o.x0 = x0 - over;
         o.x1 = x1 + over;
-        o.hasTop = medTop >= minRun * 0.5f;
-        o.hasBottom = medBot >= minRun * 0.5f;
-        o.gapTop = o.hasTop ? medTop + capH : 0;
-        o.gapBottom = o.hasBottom ? (pb - medBot) - capH : pb;
-
-        int gold = 0, tot = 0;
-        for (int xx = x0; xx <= x1; xx += 2) {
-            for (int y = 0; y < pb; y += 3) {
-                if (cls[y * w + xx] == 1) { tot++; if (goldFlag[y * w + xx] == 1) gold++; }
-            }
+        o.hasTop = hasTop;
+        o.hasBottom = hasBot;
+        float gTop = hasTop ? medTop + capH : -1;
+        float gBot = hasBot ? (pb - medBot) - capH : -1;
+        float prior = GAP_FRAC * h;
+        boolean consistent = hasTop && hasBot && (gBot - gTop) > 0.8f * prior && (gBot - gTop) < 1.25f * prior;
+        if (!consistent) {
+            // the gap is the same size every time: trust the edge that is easier to see (bottom) and derive the other
+            if (hasBot) gTop = gBot - prior;
+            else if (hasTop) gBot = gTop + prior;
+            else { gTop = 0; gBot = pb; }
         }
-        o.golden = tot > 0 && gold > tot * 0.5f;
+        o.gapTop = gTop;
+        o.gapBottom = gBot;
+        o.golden = false;
         return o;
     }
 
-    // ---- bird and pickups: connected components of warm (fire / yellow) pixels ----
-    private void findBlobs(Result res, int w, int h, float lastBx, float lastBy) {
-        Arrays.fill(seen, false);
-        float bestScore = -1;
-        for (int y0 = 0; y0 < h; y0++) {
-            for (int x0 = 0; x0 < w; x0++) {
-                int idx0 = y0 * w + x0;
-                byte c0 = cls[idx0];
-                if ((c0 != 2 && c0 != 3) || seen[idx0]) continue;
-                int sp = 0;
-                stack[sp++] = idx0; seen[idx0] = true;
-                int minx = x0, maxx = x0, miny = y0, maxy = y0, count = 0, fire = 0;
-                while (sp > 0) {
-                    int idx = stack[--sp];
-                    int cx = idx % w, cy = idx / w;
-                    count++;
-                    if (cls[idx] == 2) fire++;
-                    if (cx < minx) minx = cx;
-                    if (cx > maxx) maxx = cx;
-                    if (cy < miny) miny = cy;
-                    if (cy > maxy) maxy = cy;
-                    for (int dy = -5; dy <= 5; dy++) {
-                        int ny = cy + dy;
-                        if (ny < 0 || ny >= h) continue;
-                        for (int dx = -5; dx <= 5; dx++) {
-                            int nx = cx + dx;
-                            if (nx < 0 || nx >= w) continue;
-                            int ni = ny * w + nx;
-                            byte cn = cls[ni];
-                            if (!seen[ni] && (cn == 2 || cn == 3)) { seen[ni] = true; stack[sp++] = ni; }
-                        }
-                    }
-                }
-                int bw = maxx - minx + 1, bh = maxy - miny + 1;
-                float aspect = bw / (float) bh;
-                float fill = count / (0.785f * bw * bh);
-                float fireFrac = fire / (float) count;
-                if (DEBUG) System.out.printf("blob bw=%d bh=%d count=%d fill=%.2f fireFrac=%.2f at (%d,%d)%n", bw, bh, count, fill, fireFrac, minx, miny);
-                if (aspect < 0.7f || aspect > 1.4f) continue;
-                float cx = (minx + maxx) * 0.5f, cy = (miny + maxy) * 0.5f;
-                if (fireFrac >= 0.8f) { // orange ball = bird
-                    if (bw < 0.06f * w || bw > 0.20f * w || fill < 0.30f) continue;
-                    float score = count;
-                    if (lastBx >= 0) score -= (float) Math.hypot(cx - lastBx, cy - lastBy) * 2f;
-                    if (score > bestScore) {
-                        bestScore = score;
-                        res.birdFound = true;
-                        res.bx = cx; res.by = cy; res.br = Math.max(bw, bh) * 0.5f;
-                    }
-                } else if (fireFrac <= 0.7f && aspect >= 0.8f && aspect <= 1.25f) { // yellow face = emoji pickup
-                    if (bw < 0.06f * w || bw > 0.16f * w || fill < 0.25f) continue;
-                    Pickup p = new Pickup();
-                    p.x = cx; p.y = cy; p.r = Math.max(bw, bh) * 0.5f;
-                    res.pickups.add(p);
+    // ---- bird: the orange ball always sits at the same x, so look at a thin vertical strip there ----
+    // (a strip ignores the "+10" popup, the white wing and the white ring around the ball)
+    private void findBird(Result res, int[] pix, int w, int h, int pb) {
+        int xa = Math.round((BIRD_X - 0.055f) * w), xb = Math.round((BIRD_X + 0.015f) * w);
+        int sw = xb - xa;
+        int bestS = -1, bestE = -1, bestLen = 0;
+        int start = -1, end = -1, gap = 0;
+        for (int y = 0; y <= pb; y++) {
+            int fire = 0;
+            if (y < pb) for (int x = xa; x < xb; x++) { byte c = cls[y * w + x]; if (c == 2 || c == 3 || c == 4) fire++; }
+            boolean on = fire >= sw * 0.6f;
+            if (on) {
+                if (start < 0) start = y;
+                end = y; gap = 0;
+            } else if (start >= 0) {
+                gap++;
+                if (gap > 3 || y == pb) {
+                    int len = end - start + 1;
+                    if (len > bestLen) { bestLen = len; bestS = start; bestE = end; }
+                    start = -1; gap = 0;
                 }
             }
         }
-        if (res.birdFound) {
-            for (int i = res.pickups.size() - 1; i >= 0; i--) {
-                Pickup p = res.pickups.get(i);
-                if (Math.hypot(p.x - res.bx, p.y - res.by) < res.br * 0.9f) res.pickups.remove(i);
+        if (bestLen < 0.09f * w || bestLen > 0.23f * w) return;
+        float r = bestLen * 0.5f + 1f;
+        float cy = (bestS + bestE) * 0.5f;
+        // the ball always has a white wing on its left: reject orange things (ground, emoji faces) without one
+        int wx0 = Math.round(0.07f * w), wx1 = Math.round((BIRD_X - 0.075f) * w);
+        int wy0 = Math.max(0, Math.round(cy - 0.06f * w)), wy1 = Math.min(pb, Math.round(cy + 0.06f * w));
+        int white = 0, area = Math.max(1, (wx1 - wx0) * (wy1 - wy0));
+        for (int y = wy0; y < wy1; y++) {
+            for (int x = wx0; x < wx1; x++) {
+                int p = pix[y * w + x];
+                if (((p >> 16) & 255) > 225 && ((p >> 8) & 255) > 225 && (p & 255) > 215) white++;
             }
         }
+        if (white < area * 0.10f) return;
+        int xl = -1;
+        for (int y = Math.round(cy - 0.35f * r); y <= Math.round(cy + 0.35f * r); y++) {
+            if (y < 0 || y >= pb) continue;
+            for (int x = Math.round(0.08f * w); x < xb; x++) {
+                byte c = cls[y * w + x];
+                if (c == 2 || c == 4) { if (xl < 0 || x < xl) xl = x; break; }
+            }
+        }
+        res.birdFound = true;
+        res.bx = xl >= 0 ? xl + r : BIRD_X * w;
+        res.by = cy;
+        res.br = r;
     }
 }
