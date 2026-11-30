@@ -41,6 +41,7 @@ final class Vision {
     static final float BIRD_X = 0.25f;            // bird centre x / width (fixed in this game)
 
     static boolean DEBUG = false;
+    static boolean RING_ONLY = false; // desktop tests: skip the orange detector
     private int w, h;
     private byte[] cls;       // 1 = obstacle colour (green/gold), 2 = fire, 3 = yellow
     private byte[] goldFlag;
@@ -149,6 +150,9 @@ final class Vision {
         }
 
         findBird(res, rgb, w, h, pb);
+        // other ball skins (blue, purple, black ...): the orange test above fails, so find the ball by its white outline ring
+        if (RING_ONLY) res.birdFound = false; // test switch
+        if (!res.birdFound) findBirdRing(res, rgb, pb, lastBy);
         findPickups(res, pb);
         findPlayAgain(rgb, res, pb);
         return res;
@@ -371,5 +375,110 @@ final class Vision {
         res.bx = xl >= 0 ? xl + r : BIRD_X * w;
         res.by = cy;
         res.br = r;
+    }
+
+    // ---- bird, any colour: every ball skin has a thin WHITE ring around a coloured (non-white) ball ----
+    // For a candidate centre we sample the circle where the ring should be: the ring pixel must be near-white and
+    // the pixel just inside it clearly darker / more colourful. The left side is skipped (the white wing covers it).
+    static final float RING_R = 0.083f;   // ring radius / width (measured: 30 px at 360)
+    static final float RING_MIN_SCORE = 0.62f;
+    private static final int RING_ANG = 32;
+    private int[] minCh;                   // min(r,g,b) per pixel of the search strip
+    private int stripX0, stripW;
+    private int ringRadCache = -1;
+    private int[][] ringDx, ringDy;        // [radius variant][angle]
+    private int ringAngles;
+
+    private void ringTables(int R) {
+        if (ringRadCache == R) return;
+        ringRadCache = R;
+        // variants: offsets for radii R-5 (inside sample), R-1, R, R+1, R+2
+        int[] radii = {R - 5, R - 1, R, R + 1, R + 2};
+        int n = 0;
+        for (int k = 0; k < RING_ANG; k++) if (Math.cos(2 * Math.PI * k / RING_ANG) >= -0.55) n++;
+        ringAngles = n;
+        ringDx = new int[radii.length][n];
+        ringDy = new int[radii.length][n];
+        for (int v = 0; v < radii.length; v++) {
+            int i = 0;
+            for (int k = 0; k < RING_ANG; k++) {
+                double th = 2 * Math.PI * k / RING_ANG, c = Math.cos(th), s = Math.sin(th);
+                if (c < -0.55) continue; // wing side
+                ringDx[v][i] = (int) Math.round(c * radii[v]);
+                ringDy[v][i] = (int) Math.round(s * radii[v]);
+                i++;
+            }
+        }
+    }
+
+    /** fraction of ring samples that look like "white ring around a non-white ball" for centre (cx,cy) and radius set rv (1..3 = R-1..R+1 base) */
+    private float ringScore(int cx, int cy, int pb, int giveUpBelow) {
+        int n = ringAngles, hits = 0, miss = 0, maxMiss = n - giveUpBelow;
+        for (int i = 0; i < n; i++) {
+            int ring = 0;
+            for (int v = 1; v <= 4; v++) {
+                int x = cx + ringDx[v][i] - stripX0, y = cy + ringDy[v][i];
+                if (x < 0 || x >= stripW || y < 0 || y >= pb) continue;
+                int m = minCh[y * stripW + x];
+                if (m > ring) ring = m;
+            }
+            int xi = cx + ringDx[0][i] - stripX0, yi = cy + ringDy[0][i];
+            boolean hit = false;
+            if (xi >= 0 && xi < stripW && yi >= 0 && yi < pb) {
+                int inner = minCh[yi * stripW + xi];
+                hit = ring >= 170 && ring - inner >= 70;
+            }
+            if (hit) hits++;
+            else if (++miss > maxMiss) return 0;
+        }
+        return hits / (float) n;
+    }
+
+    private void findBirdRing(Result res, int[] pix, int pb, float lastBy) {
+        int R = Math.round(RING_R * w);
+        ringTables(R);
+        int cxa = Math.round(0.215f * w), cxb = Math.round(0.29f * w);
+        stripX0 = Math.max(0, cxa - R - 3);
+        int sx1 = Math.min(w, cxb + R + 4);
+        stripW = sx1 - stripX0;
+        if (minCh == null || minCh.length < stripW * h) minCh = new int[stripW * h];
+        for (int y = 0; y < pb; y++) {
+            int o = y * w, so = y * stripW;
+            for (int x = stripX0; x < sx1; x++) {
+                int p = pix[o + x];
+                int r = (p >> 16) & 255, g = (p >> 8) & 255, b = p & 255;
+                minCh[so + x - stripX0] = Math.min(r, Math.min(g, b));
+            }
+        }
+        int cya = Math.round(HUD_FRAC * h), cyb = pb - R / 2;
+        int need = (int) Math.ceil(RING_MIN_SCORE * ringAngles);
+        float best = 0; int bcx = -1, bcy = -1;
+        // look near the last known height first (cheap), then everywhere
+        for (int pass = 0; pass < 2 && best < RING_MIN_SCORE; pass++) {
+            int ya = cya, yb = cyb;
+            if (pass == 0) {
+                if (lastBy < 0) continue;
+                ya = Math.max(cya, Math.round(lastBy - 0.12f * h)); yb = Math.min(cyb, Math.round(lastBy + 0.12f * h));
+            }
+            for (int cy = ya; cy <= yb; cy += 2) {
+                for (int cx = cxa; cx <= cxb; cx += 2) {
+                    float s = ringScore(cx, cy, pb, need - 4);
+                    if (s > best) { best = s; bcx = cx; bcy = cy; }
+                }
+            }
+        }
+        if (bcx < 0 || best < RING_MIN_SCORE - 0.12f) return;
+        // refine to 1 px
+        for (int cy = bcy - 2; cy <= bcy + 2; cy++) {
+            for (int cx = bcx - 2; cx <= bcx + 2; cx++) {
+                float s = ringScore(cx, cy, pb, 0);
+                if (s > best) { best = s; bcx = cx; bcy = cy; }
+            }
+        }
+        if (best < RING_MIN_SCORE) return;
+        res.birdFound = true;
+        res.bx = bcx;
+        res.by = bcy;
+        res.br = R - 2; // same scale as the orange detector (radius of the coloured ball)
     }
 }

@@ -30,6 +30,7 @@ final class Brain {
         boolean scored, logged;
         float width = -1;
         double vcMax;
+        final double[] ht = new double[24]; final float[] hc = new float[24]; int hn; // gap-centre history
     }
 
     private static final class Snap {
@@ -343,6 +344,22 @@ final class Brain {
                 }
             }
             if (Math.abs(tr.vc) < 0.04 * h) tr.vcUse = 0; else tr.vcUse = tr.vc;
+            if (GAP_FIT) {
+                // least-squares slope of the gap centre over the last 0.6 s: far less noisy than frame differences,
+                // so even slow movers (which still drift 15-20 px before the bird arrives) are followed
+                if (tr.hn == tr.ht.length) { System.arraycopy(tr.ht, 1, tr.ht, 0, tr.hn - 1); System.arraycopy(tr.hc, 1, tr.hc, 0, tr.hn - 1); tr.hn--; }
+                tr.ht[tr.hn] = t; tr.hc[tr.hn] = ncy; tr.hn++;
+                double mt = 0, mc = 0; int k = 0;
+                for (int i = tr.hn - 1; i >= 0 && t - tr.ht[i] <= 0.6; i--) { mt += tr.ht[i]; mc += tr.hc[i]; k++; }
+                double vfit = 0;
+                if (k >= 5 && t - tr.ht[tr.hn - k] >= 0.2) {
+                    mt /= k; mc /= k;
+                    double num = 0, den = 0;
+                    for (int i = tr.hn - k; i < tr.hn; i++) { double u = tr.ht[i] - mt; num += u * (tr.hc[i] - mc); den += u * u; }
+                    if (den > 1e-9) vfit = num / den;
+                }
+                tr.vcUse = Math.abs(vfit) < GAP_VMIN * h ? 0 : Math.max(-0.5 * h, Math.min(0.5 * h, vfit));
+            }
             if (tr.age >= 3 && Math.abs(tr.vc) > Math.abs(tr.vcMax)) tr.vcMax = tr.vc;
             tr.cy = ncy;
             tr.gapTop = o.gapTop; tr.gapBottom = o.gapBottom; tr.gapSize = o.gapBottom - o.gapTop;
@@ -497,6 +514,13 @@ final class Brain {
                 // only start once the previous pipe is nearly done: drift allowed in the second half of the overlap
                 double leftFrac = (focus.x1 - (bx - rad)) / Math.max(1.0, focus.x1 - focus.x0 + 2 * rad);
                 if (leftFrac < 0.97) target = Math.max(cc - band, Math.min(cc + band, nc));
+            } else if (inside && after == null && tgt == focus && MID_K > 0) {
+                // next gap not on screen yet: it can be anywhere from 0.33 to 0.75 h, so wait on the side of this gap
+                // that is nearer the middle of that range (a high gap followed by a very low one is the classic killer)
+                double cc = (focus.gapTop + focus.gapBottom) * 0.5 + focus.vcUse * (tau + 0.25);
+                double band = MID_BAND * Math.max(0, focus.gapSize * 0.5 - rad - A * 0.5);
+                double mid = MID_Y * pb;
+                target = Math.max(cc - band, Math.min(cc + band, cc + MID_K * (mid - cc)));
             }
         }
         target = Math.max(lowest, Math.min(highest, target));
@@ -522,16 +546,47 @@ final class Brain {
         // a tap is still on its way to the game: wait for its effect
         if (t - lastTapT < tau + 2.5 * dtAvg + 0.03) return NONE;
 
-        double yE = birdY + vyFast * tE + 0.5 * g * tE * tE; // where the bird will be when a tap now takes effect
+        // smoother state: fit a free-fall parabola (known gravity) through every frame since the last flap took effect
+        double y0 = birdY, v0 = vyFast;
+        if (PHYS_FIT && bn >= 3 && bt[bn - 1] >= t - 1e-6) {
+            double tFrom = Math.max(t - FIT_WIN, lastTapT + tau + 0.5 * dtAvg + 0.03);
+            double tl = bt[bn - 1];
+            double su = 0, sz = 0, suu = 0, suz = 0; int k = 0;
+            for (int i = bn - 1; i >= 0 && bt[i] >= tFrom; i--) {
+                double u = bt[i] - tl, z = by[i] - 0.5 * g * u * u;
+                su += u; sz += z; suu += u * u; suz += u * z; k++;
+            }
+            if (k >= 3) {
+                double den = k * suu - su * su;
+                if (den > 1e-9) {
+                    double b = (k * suz - su * sz) / den, a = (sz - b * su) / k;
+                    if (Math.abs(b - vyFast) < 0.35 * vj) { y0 = a; v0 = b; fitUsed++; }
+                }
+            }
+        }
+        double yE = y0 + v0 * tE + 0.5 * g * tE * tE; // where the bird will be when a tap now takes effect
         boolean want = yE > target + A * 0.5 + (P.deadband - 0.2) * brad;
         boolean hitsTop = yE - A < limTop;
         boolean emergency = yE > limBot - 0.3 * rad;
         boolean wantTap = want && (!hitsTop || emergency);
+        boolean centreTap = wantTap;
 
         // the planner overrides the centre rule only when one of the two choices would lead to a certain crash
-        double vE = vyFast + g * tE;
-        int mask = planMask(up, s, yE, vE, tE, brad * (1.0 + Math.min(0.15, Math.max(0, P.margin))), g, vj);
+        double vE = v0 + g * tE;
+        int mask;
+        if (V_MODE) {
+            mask = planValue(up, s, yE, vE, tE, brad * (1.0 + Math.min(0.15, Math.max(0, P.margin))), g, vj);
+            if (mask == 0) { // nothing survives the whole horizon: fall back to the old "survive longest" answer
+                mask = planMask(up, s, yE, vE, tE, brad * (1.0 + Math.min(0.15, Math.max(0, P.margin))), g, vj);
+            }
+        } else mask = planMask(up, s, yE, vE, tE, brad * (1.0 + Math.min(0.15, Math.max(0, P.margin))), g, vj);
         lastMask = mask; lastDepth = planDepth;
+        // both choices survive: if the centre rule's choice leaves little room, take the one that keeps the bird furthest from everything
+        if (V_MODE && mask == 3) {
+            int pick = wantTap ? 1 : 0;
+            double mine = pVal[pick], other = pVal[1 - pick];
+            if (mine < V_CAP * brad && other > mine + V_EPS * brad) wantTap = !wantTap;
+        }
         // emoji (+10): detour for it only when a plan exists that gets it AND still survives the whole horizon with a safety margin
         Vision.Pickup emo = null;
         for (Vision.Pickup pk : r.pickups) if (pk.x > bx - 0.03 * w && (emo == null || pk.x < emo.x)) emo = pk;
@@ -548,8 +603,8 @@ final class Brain {
         boolean tap = wantTap;
         if (mask == 1) tap = false;
         else if (mask == 2) tap = true;
-        if (DEBUG && tap != wantTap) System.out.printf("   PLAN override t=%.2f mask=%d depth=%d wantTap=%b%n", t, mask, planDepth, wantTap);
-        if (tap != wantTap) ovrCount++;
+        if (DEBUG && tap != centreTap) System.out.printf("   PLAN override t=%.2f mask=%d depth=%d wantTap=%b%n", t, mask, planDepth, wantTap);
+        if (tap != centreTap) ovrCount++;
         if (tap) { registerTap(t); return TAP; }
         return NONE;
     }
@@ -656,6 +711,122 @@ final class Brain {
         planDepth = N;
         return result;
     }
+
+    // ---- max-min clearance planner: same search, but every state keeps the best "smallest distance to anything" so far ----
+    private float[] pcA, pcB;
+    final double[] pVal = new double[2]; // [wait now, tap now]: best worst-case clearance in px over the horizon, -1 = doomed
+
+    private double pClear(double y, double tr, double rr) {
+        double c = Math.min(y - rr, pb - rr - y);
+        if (c > 0.12 * h) c = 0.12 * h; // floor / ceiling only matter when close
+        for (int j = 0; j < pNo; j++) {
+            int o = j * 6;
+            double xl = pOb[o] - pOb[o + 2] * tr, xr = pOb[o + 1] - pOb[o + 2] * tr;
+            if (xr > bx - rr && xl < bx + rr) {
+                double vc = pOb[o + 5];
+                double cc = pOb[o + 3] + vc * Math.min(tr, 0.7);
+                double half = pOb[o + 4] - 0.22 * Math.abs(vc) * Math.min(tr, 1.0);
+                double d = half - rr - Math.abs(y - cc);
+                if (d < c) c = d;
+            }
+        }
+        return c;
+    }
+
+    /** fills pVal; returns the usual mask (bit0 wait survives, bit1 tap survives) */
+    private int planValue(List<Track> up, double s, double y0, double v0, double tE, double rr, double g, double vj) {
+        pNo = 0;
+        double lastClear = 0;
+        for (Track o : up) {
+            if (pNo >= 6) break;
+            int k = pNo * 6;
+            double sp = spd(o, s);
+            pOb[k] = o.x0; pOb[k + 1] = o.x1; pOb[k + 2] = sp;
+            pOb[k + 3] = (o.gapTop + o.gapBottom) * 0.5; pOb[k + 4] = o.gapSize * 0.5; pOb[k + 5] = o.vcUse;
+            pNo++;
+            lastClear = Math.max(lastClear, (o.x1 - (bx - rr)) / sp);
+        }
+        double horizon = Math.min(V_HMAX, Math.max(0.9, tE + lastClear + 0.15));
+        planAlloc(vj);
+        int n = pmA.length;
+        if (pcA == null || pcA.length != 2 * n) { pcA = new float[2 * n]; pcB = new float[2 * n]; }
+        int N = Math.max(3, Math.min(80, (int) Math.ceil(horizon / V_DT)));
+        byte[] cm = pmA, nm = pmB; float[] cy = pyA, ny = pyB, cv = pvA, nv = pvB, cc = pcA, nc = pcB; int[] cl = pliA, nl = pliB;
+        int cn = 0, nn;
+        double vmaxC = 1.7 * h;
+        // first step: the two first actions
+        int depth = 0;
+        {
+            nn = 0;
+            for (int a = 0; a < 2; a++) {
+                double vv = a == 1 ? -vj : v0;
+                double tr = tE + V_DT;
+                double yn = y0 + vv * V_DT + 0.5 * g * V_DT * V_DT, vn = Math.min(vmaxC, vv + g * V_DT);
+                double ym = y0 + vv * V_DT * 0.5 + 0.125 * g * V_DT * V_DT;
+                double c1 = Math.min(pClear(y0, tE, rr), Math.min(pClear(ym, tr - 0.5 * V_DT, rr), pClear(yn, tr, rr)));
+                if (c1 < 0) continue;
+                int k = cellOf(yn, vn);
+                if ((cm[k] & 4) == 0) { cm[k] = 4; cy[k] = (float) yn; cv[k] = (float) vn; cc[2 * k] = -1; cc[2 * k + 1] = -1; cl[cn++] = k; }
+                cc[2 * k + a] = (float) c1;
+            }
+            depth = cn > 0 ? 1 : 0;
+        }
+        for (int i = 1; i < N && cn > 0; i++) {
+            nn = 0;
+            double tr = tE + (i + 1) * V_DT;
+            for (int k = 0; k < cn; k++) {
+                int c = cl[k];
+                double y = cy[c], v = cv[c];
+                float va = cc[2 * c], vb = cc[2 * c + 1];
+                for (int a = 0; a < 2; a++) {
+                    double vv = v;
+                    if (a == 1) {
+                        if (v < -P_TAPGATE * vj) continue; // a real tap needs ~0.18 s after the previous one
+                        vv = -vj;
+                    }
+                    double yn = y + vv * V_DT + 0.5 * g * V_DT * V_DT;
+                    double vn = Math.min(vmaxC, vv + g * V_DT);
+                    double ym = y + vv * V_DT * 0.5 + 0.125 * g * V_DT * V_DT;
+                    double c1 = Math.min(pClear(ym, tr - 0.5 * V_DT, rr), pClear(yn, tr, rr));
+                    if (c1 < 0) continue;
+                    float na = (float) Math.min(va, c1), nb = (float) Math.min(vb, c1);
+                    if (va < 0) na = -1; if (vb < 0) nb = -1;
+                    int q = cellOf(yn, vn);
+                    if ((nm[q] & 4) == 0) { nm[q] = 4; ny[q] = (float) yn; nv[q] = (float) vn; nc[2 * q] = na; nc[2 * q + 1] = nb; nl[nn++] = q; }
+                    else { if (na > nc[2 * q]) nc[2 * q] = na; if (nb > nc[2 * q + 1]) nc[2 * q + 1] = nb; }
+                }
+            }
+            for (int k = 0; k < cn; k++) cm[cl[k]] = 0;
+            if (nn == 0) { cn = 0; break; }
+            byte[] tm = cm; cm = nm; nm = tm;
+            float[] tf = cy; cy = ny; ny = tf; tf = cv; cv = nv; nv = tf; tf = cc; cc = nc; nc = tf;
+            int[] tl = cl; cl = nl; nl = tl; cn = nn;
+            depth = i + 1;
+        }
+        double best0 = -1, best1 = -1;
+        for (int k = 0; k < cn; k++) {
+            int c = cl[k];
+            if (cc[2 * c] > best0) best0 = cc[2 * c];
+            if (cc[2 * c + 1] > best1) best1 = cc[2 * c + 1];
+            cm[c] = 0;
+        }
+        int mask = 0;
+        if (depth >= N) { if (best0 >= 0) mask |= 1; if (best1 >= 0) mask |= 2; }
+        else { best0 = -1; best1 = -1; }
+        pVal[0] = best0; pVal[1] = best1;
+        planDepth = depth;
+        return mask;
+    }
+
+    static double MID_K = d("midk", 0.0), MID_BAND = d("midband", 0.8), MID_Y = d("midy", 0.56);
+    static boolean GAP_FIT = !Boolean.getBoolean("nogapfit");
+    static double GAP_VMIN = d("gapvmin", 0.006);
+    static boolean PHYS_FIT = !Boolean.getBoolean("nofit");
+    static double FIT_WIN = d("fitwin", 0.40);
+    int fitUsed;
+    static boolean V_MODE = !Boolean.getBoolean("oldplan");
+    static double V_DT = d("vdt", 0.04), V_HMAX = d("vh", 2.4), V_CAP = d("vcap", 0.45), V_EPS = d("veps", 0.2);
+    private static double d(String k, double def) { try { String v = System.getProperty(k); return v == null ? def : Double.parseDouble(v); } catch (Exception e) { return def; } } // CAP/EPS in bird radii
 
     /** Runs the planner at decreasing safety margins and returns the mask of the first (largest) margin that survives the whole horizon. */
     private int planMask(List<Track> up, double s, double y0, double v0, double tE, double rad, double g, double vj) {
