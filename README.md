@@ -9,7 +9,43 @@ An Android app that plays a Flappy-Bird-style game (desert theme, cactus pipes, 
 3. Install `app-debug.apk` on the phone. Allow screen capture and turn on the app's Accessibility service.
 4. Open the game. The bot starts once it sees the bird.
 
-## Latest changes (30 Nov 2026)
+## Latest changes (30 Nov 2026, update 2): built from your real game video and run log
+
+### Fixed: "Play again" is pressed automatically again
+On the game-over screen, laughing emojis fall across the picture, and the bot took one of them for the bird.
+It then thought a new run had started and tapped the middle of the screen instead of the button.
+Now, whenever the black **Play again** button is visible, the run counts as over, nothing else on screen is treated as the bird, and the bot presses the button (again every 0.7 s if needed).
+Checked by replaying the end of the real video through the bot's own code: it presses the button 0.7 s after it appears, and the falling emojis no longer start a fake run.
+
+### Improved: the ball is round
+Measured on the real video: at one pass the ball entered a low gap 0.03 screen-heights *above* the gap's top edge and survived, because only its round side passed the cactus corner.
+The bot used to treat the ball as a square box, which near a cactus edge costs about 0.14 s of falling time, exactly what kills it when a high gap is followed by a low one (the most common real death in the log).
+The planner now uses a round ball.
+
+### What the real game looks like (measured from the video)
+| | Start | ~300 points |
+|---|---|---|
+| Cactus speed | 0.47 screen-widths/s | 0.62 |
+| Gap height | 0.29 of screen | 0.19-0.21 |
+| Gap centre | anywhere 0.29-0.67 | same |
+
+Gravity 1.09 screen-heights/s², one flap rises 0.084, the human flapped about once every 0.83 s.
+Real log (22 runs): every tap was delivered (0 cancelled), about 28 frames/s, tap to visible flap 34-131 ms.
+
+### Simulator now calibrated to the real game
+`tools__sim.sh` uses the measured values above (speed and gap ramp, gap range, cactus width, round ball, tap delay).
+
+| Version (calibrated sim, 450 runs) | Cactus per run | Points per run |
+|---|---|---|
+| Handoff version | 28.5 | 431 |
+| Update 1 | 28.3 | 428 |
+| **Update 2 (round ball)** | **30.2** | **460** |
+
+The simulator is still about 2.5x easier than the real phone (the real log averaged about 12 cactus per run).
+The reason is not found yet: tap delay, frame timing and vision noise were each measured and ruled out as the main cause.
+**Please send the next run log (as a file) after 20+ runs with this version.**
+
+## Earlier changes (30 Nov 2026, update 1)
 
 ### Fixed: any bird colour now works
 The bot used to find the ball only by its orange/yellow colour, so a different skin (for example dark blue) stopped it completely.
@@ -54,6 +90,7 @@ Tip: one lucky run sets the high score, so leaving the bot running for hours rai
 | `..._TapService.java` | Taps via Accessibility |
 | `..._MainActivity.java` | The app screen (copy log, reset learning) |
 | `tools__Sim.java`, `tools__T.java`, `tools__sim.sh` | PC tools: physics simulator and screenshot checker (not part of the app) |
+| `tools__Scan.java`, `tools__Replay.java` | PC tools: run Vision over video frames; replay video frames through Vision + Brain |
 
 File names use `__` instead of `/` so they can be uploaded from a phone; the build puts them back into folders.
 **Always replace all changed files together**, or the build fails.
@@ -73,5 +110,6 @@ Useful simulator switches: `-Doldplan=true -Dnofit=true -Dnogapfit=true` (previo
 
 ## History
 
-- **30 Nov 2026:** any-colour bird detection; moving-gap tracking; gravity-curve speed estimate; clearance planner. Sim +10 % (+74 % on level gaps).
+- **30 Nov 2026 (update 2):** Play-again fix (emojis on the game-over screen), round ball in the planner, simulator calibrated to the real video.
+- **30 Nov 2026 (update 1):** any-colour bird detection; moving-gap tracking; gravity-curve speed estimate; clearance planner. Sim +10 % (+74 % on level gaps).
 - **Earlier:** planner, emoji pickups, black-box trace in the log, tap statistics (TAPSTAT), cap-height fix in Vision, aim learning removed. Best real score about 610.

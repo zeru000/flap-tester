@@ -4,6 +4,7 @@ import java.util.*;
 /** Rough flappy-style simulator feeding Brain the same kind of data Vision produces. */
 public class Sim {
   static final int W = 360, H = 772, PB = 727;
+  static double SRAMP = Double.parseDouble(System.getProperty("sramp","0")), HW = Double.parseDouble(System.getProperty("hw","0.12")); static boolean SQUARE = Boolean.getBoolean("squaresim");
   static double RAMP = 0.0, LATJ = 0.0, EMO = 0.0; static double NY = 0.8, NG = 1.5, COLL = 0.85, SPD = 0.5, MOVE = 0.0, VARY = 0.0, AMPK = 1.0, FRQK = 1.0, FLK = 0.0; double lostUntil = -1;
   double G, APEX, LAT;          // physics of the "real" game (unknown to the bot)
   double SPEED = SPD * W, SPACING = 0.82 * W, GAP = 0.285 * H;
@@ -20,7 +21,7 @@ public class Sim {
     double x = 1.7 * W;
     for (int i = 0; i < 4; i++) { double[] np = newPipe(x + i * SPACING); if (i > 0) spawnEmoji(pipes.get(pipes.size() - 1), np); pipes.add(np); }
   }
-  static double GCW = Double.parseDouble(System.getProperty("gcw","0.39")); double gc() { return (0.525 - GCW / 2 + rnd.nextDouble() * GCW) * H; }
+  static double GCW = Double.parseDouble(System.getProperty("gcw","0.39")), GC0 = Double.parseDouble(System.getProperty("gc0","0.525")); double gc() { return (GC0 - GCW / 2 + rnd.nextDouble() * GCW) * H; }
   double[] newPipe(double x) {
     double size = GAP * (1 + VARY * (rnd.nextDouble() * 2 - 1)) * (RAMP > 0 ? 1.02 - 0.32 * Math.min(1.0, passes / 30.0) : 1.0);
     double amp = rnd.nextDouble() < MOVE ? (0.03 + rnd.nextDouble() * 0.07) * H * AMPK : 0;
@@ -43,24 +44,26 @@ public class Sim {
     t += dt;
     for (int i = pendingTaps.size() - 1; i >= 0; i--) if (pendingTaps.get(i) <= t) { vy = -Math.sqrt(2 * G * APEX); pendingTaps.remove(i); }
     vy += G * dt; y += vy * dt;
-    for (double[] p : pipes) p[0] -= SPEED * dt;
+    double spNow = SPEED * (1 + SRAMP * Math.min(1.0, passes / 30.0));
+    for (double[] p : pipes) p[0] -= spNow * dt;
     if (pipes.get(0)[0] < -0.2 * W) { double last = pipes.get(pipes.size() - 1)[0]; pipes.remove(0); double[] np = newPipe(last + SPACING); spawnEmoji(pipes.get(pipes.size() - 1), np); pipes.add(np); }
-    for (double[] e : emojis) e[0] -= SPEED * dt;
+    for (double[] e : emojis) e[0] -= spNow * dt;
     for (int i = emojis.size() - 1; i >= 0; i--) if (emojis.get(i)[0] < -0.2 * W) emojis.remove(i);
     double bx = 0.25 * W, rad = COLL * 0.083 * W;
     if (y + rad > PB) { dead = true; why = "FLOOR"; } if (y - rad < 0) { dead = true; why = "CEIL"; }
     for (double[] e : emojis) { if (e[2] == 0 && Math.hypot(e[0] - bx, y - e[1]) < rad + 0.055 * W) { e[2] = 1; emos++; } }
     int sc = 0;
     for (double[] p : pipes) {
-      double hw = 0.12 * W;
-      if (p[0] + hw < bx - rad && p[0] + hw > bx - rad - 3) { /* counted below */ }
+      double hw = HW * W;
       if (bx + rad > p[0] - hw && bx - rad < p[0] + hw) {
-        if (y - rad < cen(p) - p[2] / 2) { dead = true; why = "TOP" + (movingP(p) ? "-mov" : "") + (p[2] < 0.25 * H ? "-small" : ""); } else if (y + rad > cen(p) + p[2] / 2) { dead = true; why = "BOT" + (movingP(p) ? "-mov" : "") + (p[2] < 0.25 * H ? "-small" : ""); }
+        double dxc = Math.max(0, Math.max(p[0] - hw - bx, bx - (p[0] + hw)));
+        double ry = SQUARE ? rad : Math.sqrt(Math.max(0, rad * rad - dxc * dxc)); // the real ball is round
+        if (y - ry < cen(p) - p[2] / 2) { dead = true; why = "TOP" + (movingP(p) ? "-mov" : "") + (p[2] < 0.25 * H ? "-small" : ""); } else if (y + ry > cen(p) + p[2] / 2) { dead = true; why = "BOT" + (movingP(p) ? "-mov" : "") + (p[2] < 0.25 * H ? "-small" : ""); }
       }
     }
   }
   int countPassed = 0; Set<double[]> counted = new HashSet<>();
-  void score() { for (double[] p : pipes) if (!counted.contains(p) && p[0] + 0.12 * W < 0.25 * W - 0.07 * W) { counted.add(p); passes++; } }
+  void score() { for (double[] p : pipes) if (!counted.contains(p) && p[0] + HW * W < 0.25 * W - 0.07 * W) { counted.add(p); passes++; } }
 
   Vision.Result view() {
     Vision.Result r = new Vision.Result();
@@ -68,10 +71,10 @@ public class Sim {
     r.birdFound = !(t < lostUntil); if (r.birdFound && rnd.nextDouble() < FLK) { lostUntil = t + 0.15 + rnd.nextDouble() * 0.2; r.birdFound = false; }
     r.bx = (float) (0.25 * W); r.by = (float) (y + rnd.nextGaussian() * NY); r.br = (float) (0.078 * W);
     for (double[] p : pipes) {
-      double left = p[0] - 0.0915 * W, right = p[0] + 0.0915 * W;
+      double left = p[0] - HW * W, right = p[0] + HW * W;
       double SEE = Double.parseDouble(System.getProperty("see","1")) * W; if (right < 0 || left > SEE - 6) continue;
       double vr = Math.min(right, SEE - 1), vl = Math.max(left, 0);
-      double bw = vr - vl, over = 0.14 * bw;
+      double over = 0;
       Vision.Obstacle o = new Vision.Obstacle();
       o.x0 = (float) (vl - over); o.x1 = (float) (vr + over);
       o.gapTop = (float) (cen(p) - p[2] / 2 + rnd.nextGaussian() * NG); o.gapBottom = (float) (cen(p) + p[2] / 2 + rnd.nextGaussian() * NG);
@@ -101,7 +104,7 @@ public class Sim {
       else { r = new Vision.Result(); r.playBottom = PB; r.brightness = 200; }
       // frame delay of ~1 frame is ignored; tap latency modelled in step()
       int act = b.onFrame(r, wall, false);
-      if (act == Brain.TAP && playing) s.pendingTaps.add(wall + s.LAT);
+      if (act == Brain.TAP && playing) s.pendingTaps.add(wall + s.LAT + LATJ * (s.rnd.nextDouble() * 2 - 1));
       if (act == Brain.RESTART && !playing && wall - deadAt > 1.0) { s.reset(); s.counted.clear(); playing = true; }
       if (act == Brain.RESTART && playing && s.y > 0) { s.pendingTaps.add(wall + s.LAT); }
     }

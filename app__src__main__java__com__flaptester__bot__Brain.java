@@ -101,6 +101,16 @@ final class Brain {
         isDay = day;
         themeInit = true;
 
+        // game-over screen ('Play again' button visible): the run is over, whatever else seems to move there
+        // (falling laughing emojis on that screen used to look like the bird, so the bot never pressed the button)
+        if (r.btnY > 0) {
+            if (running) endRun(t);
+            dynSince = -1;
+            if (idleStart < 0) idleStart = t;
+            if (t - lastRestartT > 0.7) { lastRestartT = t; return RESTART; }
+            return NONE;
+        }
+
         // a repeated (unchanged) frame carries no motion information, so it never feeds the bird or obstacle tracking
         if (r.birdFound) {
             bx = r.bx; brad = r.br; birdY = r.by; lastBirdT = t;
@@ -644,6 +654,17 @@ final class Brain {
         return yb * pVB + vb;
     }
 
+    /**
+     * The ball is ROUND (measured on a real game video: a pass that a square box would call a crash by 23 px was fine).
+     * Near the cactus' left/right edge only the curved part of the ball can touch the cap, so the bird may be
+     * that much further up/down. This gives about 0.14 s more falling time when entering and leaving a gap.
+     */
+    private double ry(double xl, double xr, double rr) {
+        if (!ROUND) return rr;
+        double dx = Math.max(0, Math.max(xl - bx, bx - xr));
+        return dx >= rr ? 0 : Math.sqrt(rr * rr - dx * dx);
+    }
+
     private boolean pOk(double y, double tr, double rr) {
         if (y < rr || y > pb - rr) return false;
         if (pEmo) {
@@ -657,7 +678,7 @@ final class Brain {
                 double vc = pOb[o + 5];
                 double c = pOb[o + 3] + vc * Math.min(tr, 0.7);
                 double half = pOb[o + 4] - 0.22 * Math.abs(vc) * Math.min(tr, 1.0); // moving gaps: trust less further out
-                if (Math.abs(y - c) > half - rr) return false;
+                if (Math.abs(y - c) > half - ry(xl, xr, rr)) return false;
             }
         }
         return true;
@@ -726,7 +747,7 @@ final class Brain {
                 double vc = pOb[o + 5];
                 double cc = pOb[o + 3] + vc * Math.min(tr, 0.7);
                 double half = pOb[o + 4] - 0.22 * Math.abs(vc) * Math.min(tr, 1.0);
-                double d = half - rr - Math.abs(y - cc);
+                double d = half - ry(xl, xr, rr) - Math.abs(y - cc);
                 if (d < c) c = d;
             }
         }
@@ -818,6 +839,7 @@ final class Brain {
         return mask;
     }
 
+    static boolean ROUND = !Boolean.getBoolean("square");
     static double MID_K = d("midk", 0.0), MID_BAND = d("midband", 0.8), MID_Y = d("midy", 0.56);
     static boolean GAP_FIT = !Boolean.getBoolean("nogapfit");
     static double GAP_VMIN = d("gapvmin", 0.006);
