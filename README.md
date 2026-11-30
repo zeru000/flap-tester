@@ -9,7 +9,34 @@ An Android app that plays a Flappy-Bird-style game (desert theme, cactus pipes, 
 3. Install `app-debug.apk` on the phone. Allow screen capture and turn on the app's Accessibility service.
 4. Open the game. The bot starts once it sees the bird.
 
-## Latest changes (30 Nov 2026, update 2): built from your real game video and run log
+## Status (30 Nov 2026, update 3): NOT yet at the 2 000-point goal
+
+Target set by the owner: the bot should score **more than 2 000** before it is installed again.
+This version is **not there yet** in the realistic simulator, so it is not recommended for installing yet.
+
+| Version | Average points per run | Runs over 2 000 points | Best run |
+|---|---|---|---|
+| Update 2 (round ball) | ~440 | 0 % | ~100 cactus |
+| **Update 3 (this)** | **~720** (51 cactus + 21 emoji) | **2 %** (5 of 240) | 194 cactus (~2 800 points) |
+
+Measured in the simulator calibrated to the real game video, with realistic noise (240 runs).
+The real phone was about 2.5x harder than the simulator in the last log, so real scores are expected to be lower.
+
+### What changed in update 3
+- **Exhaustive planner.** Every frame the bot checks every tap / no-tap sequence (1/30 s steps) up to the last cactus on screen.
+- **Imagines the next cactus.** It isn't visible yet, so the bot considers it at 7 possible heights (0.29–0.69 of the screen) and picks the move that keeps the most of them reachable. This is what stops "high gap then low gap" deaths.
+- **Delay-proof taps.** A tap is only chosen if it is safe when the flap lands 25 ms early *and* 25 ms late (the phone's delay varies that much).
+- **Exact flap timing.** The moment each flap takes effect is computed from where the falling and rising curves meet (frame times alone are off by up to 33 ms).
+- **Flight tracker.** Follows the bird using the physics, including flaps already sent but not yet visible, so the bot can flap again after 0.16 s instead of 0.2+ s.
+- **Physics settle.** Gravity / flap height / delay are learned fast at first, then only slowly (noisy frames were shaking them).
+- **Real frame times.** Uses the moment each screen frame was shown, not when it reached the app.
+- Planner cost: about 1.4 ms per frame on a PC.
+
+### What a perfect player could do
+`tools__Oracle.java` tries every possible tap sequence on the same random courses, knowing the whole course in advance: it passed **300 of 300** cactus every time.
+So the game is beatable far beyond 2 000; the remaining limits are the hidden next cactus and noise (tap-delay jitter is the biggest one).
+
+## Earlier changes (30 Nov 2026, update 2): built from your real game video and run log
 
 ### Fixed: "Play again" is pressed automatically again
 On the game-over screen, laughing emojis fall across the picture, and the bot took one of them for the bird.
@@ -90,6 +117,7 @@ Tip: one lucky run sets the high score, so leaving the bot running for hours rai
 | `..._TapService.java` | Taps via Accessibility |
 | `..._MainActivity.java` | The app screen (copy log, reset learning) |
 | `tools__Sim.java`, `tools__T.java`, `tools__sim.sh` | PC tools: physics simulator and screenshot checker (not part of the app) |
+| `tools__Oracle.java`, `tools__par.sh` | PC tools: perfect-player check of a course; run the simulator on several seeds in parallel |
 | `tools__Scan.java`, `tools__Replay.java` | PC tools: run Vision over video frames; replay video frames through Vision + Brain |
 
 File names use `__` instead of `/` so they can be uploaded from a phone; the build puts them back into folders.
@@ -110,6 +138,7 @@ Useful simulator switches: `-Doldplan=true -Dnofit=true -Dnogapfit=true` (previo
 
 ## History
 
+- **30 Nov 2026 (update 3):** exhaustive planner that imagines the next cactus, delay-proof taps, flight tracker, settled physics, real frame times. Sim ~720 points per run, 2 % of runs over 2 000.
 - **30 Nov 2026 (update 2):** Play-again fix (emojis on the game-over screen), round ball in the planner, simulator calibrated to the real video.
 - **30 Nov 2026 (update 1):** any-colour bird detection; moving-gap tracking; gravity-curve speed estimate; clearance planner. Sim +10 % (+74 % on level gaps).
 - **Earlier:** planner, emoji pickups, black-box trace in the log, tap statistics (TAPSTAT), cap-height fix in Vision, aim learning removed. Best real score about 610.

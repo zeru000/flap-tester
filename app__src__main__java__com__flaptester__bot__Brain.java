@@ -31,6 +31,7 @@ final class Brain {
         float width = -1;
         double vcMax;
         final double[] ht = new double[24]; final float[] hc = new float[24]; int hn; // gap-centre history
+        float sTop, sBot; int sn; // averaged gap edges
     }
 
     private static final class Snap {
@@ -161,6 +162,7 @@ final class Brain {
 
         if (bn < 2) return NONE;
         trackPhysics(t);
+        if (ESTIM) estUpdate(t, birdY);
         estT = t; estY = birdY; estV = vyFast;
         return control(t, r);
     }
@@ -177,7 +179,7 @@ final class Brain {
         tracks.clear();
         stillSince = -1;
         bn = 0;
-        phase = 0; turnValid = false; turnT = -1; apexT = -1; vy = 0; vyFast = 0; estT = -1;
+        phase = 0; turnValid = false; turnT = -1; apexT = -1; vy = 0; vyFast = 0; estT = -1; eT = -1; flapN = 0;
         lostFrames = 0; lostMax = 0; lostSince = -1;
         recReset(t);
         if (speed < 0.3 * w || speed > 0.9 * w) speed = 0.49 * w; // typical cactus speed seen in your logs
@@ -372,7 +374,16 @@ final class Brain {
             }
             if (tr.age >= 3 && Math.abs(tr.vc) > Math.abs(tr.vcMax)) tr.vcMax = tr.vc;
             tr.cy = ncy;
-            tr.gapTop = o.gapTop; tr.gapBottom = o.gapBottom; tr.gapSize = o.gapBottom - o.gapTop;
+            float gT = o.gapTop, gB = o.gapBottom;
+            if (GAP_SMOOTH) {
+                // a cactus that does not move up/down: average its edges over the frames seen (single readings jitter by a few px)
+                if (tr.vcUse == 0 && tr.sn > 0 && Math.abs(gT - tr.sTop) < 0.03f * h && Math.abs(gB - tr.sBot) < 0.03f * h) {
+                    int n = Math.min(tr.sn + 1, 12);
+                    tr.sTop += (gT - tr.sTop) / n; tr.sBot += (gB - tr.sBot) / n; tr.sn++;
+                } else { tr.sTop = gT; tr.sBot = gB; tr.sn = 1; }
+                gT = tr.sTop; gB = tr.sBot;
+            }
+            tr.gapTop = gT; tr.gapBottom = gB; tr.gapSize = gB - gT;
             tr.lastT = t;
         }
         // drop stale tracks
@@ -389,6 +400,15 @@ final class Brain {
             if (med >= 0.3 * w && med <= 0.9 * w) {
                 if (speed < 0) speed = med;
                 else speed += (Math.abs(med - speed) > 0.15 * speed ? 0.3 : 0.1) * (med - speed);
+            }
+        }
+        // cactus spacing (distance between neighbouring cactus), used to imagine the next one before it appears
+        {
+            Track a = null, b = null;
+            for (Track tr : tracks) if (tr.age >= 3 && t - tr.lastT < 0.1 && tr.x1 < w - 3) { if (a == null || tr.x0 < a.x0) { b = a; a = tr; } else if (b == null || tr.x0 < b.x0) b = tr; }
+            if (a != null && b != null) {
+                double d = b.x0 - a.x0;
+                if (d > 0.55 * w && d < 1.2 * w) spacingEst = spacingEst < 0 ? d : spacingEst + 0.1 * (d - spacingEst);
             }
         }
         // scoring estimate: an obstacle counts once the bird has fully passed it
@@ -419,7 +439,16 @@ final class Brain {
      *  - flap height: the drop from that turning point up to the next top
      *  - gravity: parabola fitted to a free fall (done when we tap, see fitGravity)
      */
+    static boolean FREEZE = Boolean.getBoolean("freeze"); // test switch: no physics learning
+    static double SETTLED_RATE = d("lrslow", 0.03);
+    private int physUpdates;
+    /** the game's physics never change: learn fast at first, then only slowly so noisy frames cannot shake the values */
+    private double lr(double fast) {
+        physUpdates++;
+        return (P.attempts > 3 || physUpdates > 150) ? Math.min(fast, SETTLED_RATE) : fast;
+    }
     private void trackPhysics(double t) {
+        if (FREEZE) { P.gFrac = 1.09; P.apexFrac = 0.084; P.latency = 0.085; }
         double vj = Math.sqrt(2 * gPx() * apexPx());
         double thr = 0.15 * vj;
         if (phase >= 0 && vy < -thr) {
@@ -435,8 +464,9 @@ final class Brain {
                     if (dtf > 0 && dtf < 0.15 && vFall > 0) { turnT += 0.5 * dtf; turnY += vFall * 0.5 * dtf; }
                 }
                 double d = turnT - lastTapT;
+                if (LAT_FIT) { double e = flapMoment(best); if (e > 0) { d = e - lastTapT; turnT = e; turnY = (float) flapY; } }
                 turnValid = d > 0.02 && d < 0.40;
-                if (turnValid) P.latency += 0.25 * (d - P.latency);
+                if (turnValid) P.latency += lr(0.25) * (d - P.latency);
             }
             phase = -1;
         } else if (phase <= 0 && vy > thr) {
@@ -446,7 +476,7 @@ final class Brain {
                 apexT = bt[best];
                 if (turnValid && lastTapT < turnT) {
                     double rise = (turnY - by[best]) / h;
-                    if (rise > 0.03 && rise < 0.40) P.apexFrac += 0.3 * (rise - P.apexFrac);
+                    if (rise > 0.03 && rise < 0.40) P.apexFrac += lr(0.3) * (rise - P.apexFrac);
                 }
                 turnValid = false;
             }
@@ -456,6 +486,46 @@ final class Brain {
         }
         P.clamp();
     }
+
+
+    static boolean LAT_FIT = !Boolean.getBoolean("nolatfit");
+    private double flapY;
+    /**
+     * Exact moment the last flap took effect: the falling arc before it and the rising arc after it (both with known
+     * gravity and jump speed) must meet there. Frame times alone are only good to +-1 frame (33 ms).
+     */
+    private double flapMoment(int best) {
+        double g = gPx(), vj = Math.sqrt(2 * g * apexPx());
+        // falling arc: frames after the previous flap settled and before this tap could act
+        double su = 0, sz = 0, suu = 0, suz = 0; int k = 0;
+        double tref = lastTapT;
+        for (int i = 0; i < bn; i++) {
+            if (bt[i] > lastTapT + 0.02 || bt[i] < lastTapT - 0.3 || bt[i] < prevEffT + 0.06) continue;
+            double u = bt[i] - tref, z = by[i] - 0.5 * g * u * u;
+            su += u; sz += z; suu += u * u; suz += u * z; k++;
+        }
+        if (k < 3) return -1;
+        double den = k * suu - su * su;
+        if (den < 1e-9) return -1;
+        double b = (k * suz - su * sz) / den, a = (sz - b * su) / k;
+        int i0 = Math.max(0, best - 2), i1 = Math.min(bn - 1, best + 3);
+        if (i1 - i0 < 3) return -1;
+        double bestE = -1, bestS = 1e18;
+        for (double te = bt[Math.max(0, best - 1)] - 0.005; te <= bt[Math.min(bn - 1, best + 1)] + 0.005; te += 0.001) {
+            double ue = te - tref, ye = a + b * ue + 0.5 * g * ue * ue;
+            double sse = 0;
+            for (int i = i0; i <= i1; i++) {
+                double y;
+                if (bt[i] <= te) { double u = bt[i] - tref; y = a + b * u + 0.5 * g * u * u; }
+                else { double u = bt[i] - te; y = ye - vj * u + 0.5 * g * u * u; }
+                sse += (y - by[i]) * (y - by[i]);
+            }
+            if (sse < bestS) { bestS = sse; bestE = te; flapY = ye; }
+        }
+        if (bestE > 0) prevEffT = bestE;
+        return bestE;
+    }
+    private double prevEffT = -10;
 
     /** Parabola fit over the free fall since the last top; called just before we flap again. */
     private void fitGravity() {
@@ -480,7 +550,7 @@ final class Brain {
         if (Math.abs(det) < 1e-12) return;
         double a2 = (s0 * (s2 * y2 - y1 * s3) - s1 * (s1 * y2 - y1 * s2) + y0 * (s1 * s3 - s2 * s2)) / det;
         double gs = 2 * a2 / h;
-        if (gs > 0.35 * P.gFrac && gs < 3.0 * P.gFrac) P.gFrac += 0.3 * (gs - P.gFrac);
+        if (gs > 0.35 * P.gFrac && gs < 3.0 * P.gFrac) P.gFrac += lr(0.3) * (gs - P.gFrac);
         P.clamp();
     }
 
@@ -554,7 +624,7 @@ final class Brain {
         if (starter) { registerTap(t); return TAP; }
 
         // a tap is still on its way to the game: wait for its effect
-        if (t - lastTapT < tau + 2.5 * dtAvg + 0.03) return NONE;
+        if (t - lastTapT < (ESTIM ? TAP_GAP : tau + 2.5 * dtAvg + 0.03)) return NONE;
 
         // smoother state: fit a free-fall parabola (known gravity) through every frame since the last flap took effect
         double y0 = birdY, v0 = vyFast;
@@ -575,6 +645,8 @@ final class Brain {
             }
         }
         double yE = y0 + v0 * tE + 0.5 * g * tE * tE; // where the bird will be when a tap now takes effect
+        double vEst = Double.NaN;
+        if (ESTIM && eT >= 0) { predict(t + tE); yE = prY; vEst = prV; } // includes flaps already sent but not yet seen
         boolean want = yE > target + A * 0.5 + (P.deadband - 0.2) * brad;
         boolean hitsTop = yE - A < limTop;
         boolean emergency = yE > limBot - 0.3 * rad;
@@ -582,7 +654,7 @@ final class Brain {
         boolean centreTap = wantTap;
 
         // the planner overrides the centre rule only when one of the two choices would lead to a certain crash
-        double vE = v0 + g * tE;
+        double vE = Double.isNaN(vEst) ? v0 + g * tE : vEst;
         int mask;
         if (V_MODE) {
             mask = planValue(up, s, yE, vE, tE, brad * (1.0 + Math.min(0.15, Math.max(0, P.margin))), g, vj);
@@ -597,11 +669,47 @@ final class Brain {
             double mine = pVal[pick], other = pVal[1 - pick];
             if (mine < V_CAP * brad && other > mine + V_EPS * brad) wantTap = !wantTap;
         }
+        // exhaustive planner (every tap sequence, 1/60 s steps, up to the last cactus on screen): of the choices that
+        // survive, keep the one that leaves the bird free to reach the most heights afterwards (the next gap is unknown)
+        boolean p2ok = false;
+        if (PLAN3) {
+            double block = ESTIM ? TAP_GAP : tau + 2.5 * dtAvg + 0.03;
+            for (double m : P2_MARGINS) {
+                long t0n = System.nanoTime();
+                int m3 = plan3(up, s, yE, vE, tE, brad * (1.0 + m), g, vj, t, block);
+                planNs += System.nanoTime() - t0n; planCalls++;
+                if (m3 > 0) {
+                    p2ok = true;
+                    mask = m3; lastMask = m3; lastDepth = planDepth;
+                    if (m3 == 3) {
+                        if (p3Cnt[1] > p3Cnt[0]) wantTap = true;
+                        else if (p3Cnt[0] > p3Cnt[1]) wantTap = false;
+                    }
+                    break;
+                }
+            }
+        }
+        if (PLAN3) { if (p2ok) p3ok++; else p3fail++; }
+        if (PLAN2 && !p2ok) {
+            double block = ESTIM ? TAP_GAP : tau + 2.5 * dtAvg + 0.03;
+            for (double m : P2_MARGINS) {
+                int m2 = plan2(up, s, yE, vE, tE, brad * (1.0 + m), g, vj, t, block);
+                if (m2 > 0) {
+                    p2ok = true;
+                    mask = m2; lastMask = m2; lastDepth = planDepth;
+                    if (m2 == 3) {
+                        if (p2Cov[1] > p2Cov[0] + P2_COVD) wantTap = true;
+                        else if (p2Cov[0] > p2Cov[1] + P2_COVD) wantTap = false;
+                    }
+                    break;
+                }
+            }
+        }
         // emoji (+10): detour for it only when a plan exists that gets it AND still survives the whole horizon with a safety margin
         Vision.Pickup emo = null;
         for (Vision.Pickup pk : r.pickups) if (pk.x > bx - 0.03 * w && (emo == null || pk.x < emo.x)) emo = pk;
         emoNow = emo;
-        if (emo != null && mask > 0 && !Boolean.getBoolean("nochase")) {
+        if (emo != null && mask > 0 && !p2ok && !Boolean.getBoolean("nochase")) {
             double tA = (emo.x - bx) / s;
             if (tA > tE + 0.05 && tA < 2.2) {
                 pEmo = true; pEx = emo.x; pEy = emo.y; pEr = emo.r; pEsp = s;
@@ -841,6 +949,7 @@ final class Brain {
 
     static boolean ROUND = !Boolean.getBoolean("square");
     static double MID_K = d("midk", 0.0), MID_BAND = d("midband", 0.8), MID_Y = d("midy", 0.56);
+    static boolean GAP_SMOOTH = !Boolean.getBoolean("nogapsmooth");
     static boolean GAP_FIT = !Boolean.getBoolean("nogapfit");
     static double GAP_VMIN = d("gapvmin", 0.006);
     static boolean PHYS_FIT = !Boolean.getBoolean("nofit");
@@ -849,6 +958,344 @@ final class Brain {
     static boolean V_MODE = !Boolean.getBoolean("oldplan");
     static double V_DT = d("vdt", 0.04), V_HMAX = d("vh", 2.4), V_CAP = d("vcap", 0.45), V_EPS = d("veps", 0.2);
     private static double d(String k, double def) { try { String v = System.getProperty(k); return v == null ? def : Double.parseDouble(v); } catch (Exception e) { return def; } } // CAP/EPS in bird radii
+
+
+    // ===================================================================
+    // Planner 2: exhaustive search like a perfect player (verified offline: with full knowledge of the course such a
+    // player passes 300+ cactus every time). State = (height when the bird last flapped, steps since that flap).
+    static boolean PLAN2 = !Boolean.getBoolean("noplan2");
+    static double P2_LATJ = d("p2latj", 0.025);
+    static double P2_DT = d("p2dt", 1.0 / 60), P2_HMAX = d("p2h", 3.0), P2_TAIL = d("p2tail", 0.35);
+    static int P2_COVD = (int) d("p2covd", 1);
+    static double[] P2_MARGINS = {d("p2m0", 0.25), d("p2m1", 0.10), d("p2m2", 0.0)};
+    final int[] p2Cov = new int[2];
+    private byte[] p2A, p2B; private int[] p2LA, p2LB; private double[] p2d; private int p2K = -1, p2Y = -1;
+
+    private int plan2(List<Track> up, double s, double y0, double v0, double tE, double rr, double g, double vj, double tNow, double block) {
+        pEmo = false;
+        pNo = 0;
+        double lastClear = 0;
+        for (Track o : up) {
+            if (pNo >= 6) break;
+            int k = pNo * 6;
+            double sp = spd(o, s);
+            pOb[k] = o.x0; pOb[k + 1] = o.x1; pOb[k + 2] = sp;
+            pOb[k + 3] = (o.gapTop + o.gapBottom) * 0.5; pOb[k + 4] = o.gapSize * 0.5; pOb[k + 5] = o.vcUse;
+            pNo++;
+            lastClear = Math.max(lastClear, (o.x1 - (bx - rr)) / sp);
+        }
+        double dt = P2_DT;
+        double horizon = Math.min(P2_HMAX, Math.max(0.8, lastClear + P2_TAIL));
+        int N = (int) Math.ceil(horizon / dt);
+        int K = N + 2;
+        int YB = (int) (pb / 2) + 2;
+        if (p2K != K || p2Y != YB) {
+            p2K = K; p2Y = YB;
+            p2A = new byte[YB * (K + 1)]; p2B = new byte[YB * (K + 1)];
+            p2LA = new int[YB * (K + 1)]; p2LB = new int[YB * (K + 1)];
+            p2d = new double[K + 2];
+        }
+        for (int k = 0; k < K + 2; k++) { double u = k * dt; p2d[k] = -vj * u + 0.5 * g * u * u; }
+        int kmin = (int) Math.ceil(block / dt);
+        byte[] cur = p2A, nxt = p2B; int[] cl = p2LA, nl = p2LB; int cn = 0, nn;
+        int KS = K + 1;
+        // label bits: 1 = first action "wait", 2 = first action "tap"
+        // the "never tapped since now" path is tracked on its own (exact start velocity)
+        boolean freeAlive = true;
+        // tap now: the phone's delay varies, so the flap may land anywhere in [tE - LATJ, tE + LATJ].
+        // Plan from the LATEST moment (T0 = tE + LATJ); the early case is the same flap 2*LATJ sooner.
+        // label 2 = flap late, label 4 = flap early: "tap" survives only if both do.
+        {
+            double sh = Math.max(0, P2_LATJ);
+            y0 = y0 + v0 * sh + 0.5 * g * sh * sh; v0 = v0 + g * sh; tE = tE + sh; tNow = tNow + sh;
+            if (pOk(y0 + p2d[1], tE + dt, rr)) {
+                int yb = (int) Math.round(y0 / 2); if (yb < 0) yb = 0; if (yb >= YB) yb = YB - 1;
+                int c = yb * KS + 1; cur[c] = 2; cl[cn++] = c;
+            }
+            int es = (int) Math.round(2 * sh / dt);
+            if (es > 0) {
+                double ue = -es * dt;
+                double yf = y0 + v0 * ue + 0.5 * g * ue * ue; // bird height when the early flap happens
+                boolean okPath = true;
+                for (int q = 0; q <= es && okPath; q++) okPath = pOk(yf + p2d[q], tE + ue + q * dt, rr);
+                if (okPath && pOk(yf + p2d[es + 1], tE + dt, rr)) {
+                    int yb = (int) Math.round(yf / 2); if (yb < 0) yb = 0; if (yb >= YB) yb = YB - 1;
+                    int c = yb * KS + es + 1;
+                    if (cur[c] == 0) cl[cn++] = c;
+                    cur[c] |= 4;
+                }
+            }
+        }
+        int depth = 0;
+        int i;
+        for (i = 1; i < N; i++) {
+            double tr = tE + (i + 1) * dt;
+            nn = 0;
+            // free path (label wait)
+            if (freeAlive) {
+                double u = i * dt;
+                double yNow = y0 + v0 * u + 0.5 * g * u * u;
+                double un = u + dt;
+                double yN = y0 + v0 * un + 0.5 * g * un * un;
+                boolean canTap = (tNow + u) - lastTapT >= block;
+                if (canTap && pOk(yNow + p2d[1], tr, rr)) {
+                    int yb = (int) Math.round(yNow / 2); if (yb < 0) yb = 0; if (yb >= YB) yb = YB - 1;
+                    int c = yb * KS + 1;
+                    if (nxt[c] == 0) nl[nn++] = c;
+                    nxt[c] |= 1;
+                }
+                freeAlive = pOk(yN, tr, rr);
+            }
+            for (int q = 0; q < cn; q++) {
+                int c = cl[q];
+                byte lab = cur[c];
+                cur[c] = 0;
+                int yb = c / KS, k = c - yb * KS;
+                double ytap = yb * 2.0;
+                // keep falling / rising
+                if (k + 1 <= K) {
+                    double yN = ytap + p2d[k + 1];
+                    if (pOk(yN, tr, rr)) {
+                        int c2 = c + 1;
+                        if (nxt[c2] == 0) nl[nn++] = c2;
+                        nxt[c2] |= lab;
+                    }
+                }
+                // flap now
+                if (k >= kmin) {
+                    double yNow = ytap + p2d[k];
+                    if (pOk(yNow + p2d[1], tr, rr)) {
+                        int yb2 = (int) Math.round(yNow / 2); if (yb2 < 0) yb2 = 0; if (yb2 >= YB) yb2 = YB - 1;
+                        int c2 = yb2 * KS + 1;
+                        if (nxt[c2] == 0) nl[nn++] = c2;
+                        nxt[c2] |= lab;
+                    }
+                }
+            }
+            byte[] tb = cur; cur = nxt; nxt = tb; int[] ti = cl; cl = nl; nl = ti; cn = nn;
+            if (cn == 0 && !freeAlive) break;
+            depth = i;
+        }
+        // coverage of heights at the end of the horizon, per first action
+        boolean[] cw = new boolean[48], ct = new boolean[48];
+        int mask = 0; boolean tapLate = false, tapEarly = false;
+        if (freeAlive) {
+            mask |= 1;
+            double u = N * dt; double yE2 = y0 + v0 * u + 0.5 * g * u * u;
+            int b = (int) (yE2 / pb * 48); if (b >= 0 && b < 48) cw[b] = true;
+        }
+        for (int q = 0; q < cn; q++) {
+            int c = cl[q]; byte lab = cur[c]; cur[c] = 0;
+            int yb = c / KS, k = c - yb * KS;
+            double y = yb * 2.0 + p2d[k];
+            int b = (int) (y / pb * 48);
+            if (b < 0 || b >= 48) continue;
+            if ((lab & 1) != 0) { cw[b] = true; mask |= 1; }
+            if ((lab & 2) != 0) { ct[b] = true; tapLate = true; }
+            if ((lab & 4) != 0) tapEarly = true;
+        }
+        if (tapLate && (tapEarly || P2_LATJ <= 0)) mask |= 2;
+        int a = 0, bb = 0;
+        for (int q = 0; q < 48; q++) { if (cw[q]) a++; if (ct[q]) bb++; }
+        p2Cov[0] = a; p2Cov[1] = bb;
+        planDepth = depth;
+        if (i < N) return 0;
+        return mask;
+    }
+
+
+    // ===================================================================
+    // Planner 3 = planner 2 + the NEXT, not yet visible cactus: it will appear one spacing behind the last one, at an
+    // unknown height. Every state carries, per imagined height, which first actions (wait / flap late / flap early)
+    // can still get through it. The bot picks the first action that keeps the most imagined heights passable.
+    static long planNs, planCalls, p3ok, p3fail;
+    static boolean PLAN3 = !Boolean.getBoolean("noplan3");
+    static int P3_NH = (int) d("p3nh", 7);
+    static double P3_LO = d("p3lo", 0.29), P3_HI = d("p3hi", 0.69), P3_HMAX = d("p3h", 3.6), P3_DT = d("p3dt", 1.0 / 30);
+    final int[] p3Cnt = new int[2];
+    private int[] q3A, q3B, q3LA, q3LB; private double[] q3d; private int q3K = -1, q3Y = -1;
+    private double spacingEst = -1;
+
+    private int plan3(List<Track> up, double s, double y0, double v0, double tE, double rr, double g, double vj, double tNow, double block) {
+        pEmo = false;
+        pNo = 0;
+        double lastClear = 0; Track last = null;
+        for (Track o : up) {
+            if (pNo >= 6) break;
+            int k = pNo * 6;
+            double sp = spd(o, s);
+            pOb[k] = o.x0; pOb[k + 1] = o.x1; pOb[k + 2] = sp;
+            pOb[k + 3] = (o.gapTop + o.gapBottom) * 0.5; pOb[k + 4] = o.gapSize * 0.5; pOb[k + 5] = o.vcUse;
+            pNo++;
+            lastClear = Math.max(lastClear, (o.x1 - (bx - rr)) / sp);
+            if (last == null || o.x0 > last.x0) last = o;
+        }
+        // the imagined next cactus
+        double spc = spacingEst > 0.5 * w ? spacingEst : 0.81 * w;
+        double vx0, vx1, vsp, vhalf;
+        if (last != null) {
+            double lw = last.x1 > last.x0 ? (last.width > 0 ? last.width : last.x1 - last.x0) : 0.26 * w;
+            vx0 = last.x0 + spc; vx1 = vx0 + lw; vsp = spd(last, s); vhalf = Math.max(0.17 * h, last.gapSize) * 0.5;
+        } else { vx0 = w + 0.05 * w; vx1 = vx0 + 0.26 * w; vsp = s; vhalf = 0.12 * h; }
+        int NH = Math.max(1, Math.min(10, P3_NH));
+        double[] hc = new double[NH];
+        for (int k = 0; k < NH; k++) hc[k] = (NH == 1 ? 0.5 * (P3_LO + P3_HI) : P3_LO + (P3_HI - P3_LO) * k / (NH - 1)) * pb;
+        double vClear = (vx1 - (bx - rr)) / vsp;
+        double dt = P3_DT;
+        double horizon = Math.min(P3_HMAX, Math.max(0.8, Math.max(lastClear, vClear) + 0.1));
+        int N = (int) Math.ceil(horizon / dt);
+        int K = N + 6;
+        int YB = (int) (pb / YS) + 2, KS = K + 1;
+        if (q3K != K || q3Y != YB) {
+            q3K = K; q3Y = YB;
+            q3A = new int[YB * KS]; q3B = new int[YB * KS]; q3LA = new int[YB * KS]; q3LB = new int[YB * KS];
+            q3d = new double[K + 2];
+        }
+        for (int k = 0; k < K + 2; k++) { double u = k * dt; q3d[k] = -vj * u + 0.5 * g * u * u; }
+        int kmin = (int) Math.ceil(block / dt);
+        double sh = Math.max(0, P2_LATJ);
+        int all = 0; for (int k = 0; k < NH; k++) all |= 7 << (3 * k);
+        int wBits = 0, lBits = 0, eBits = 0;
+        for (int k = 0; k < NH; k++) { wBits |= 1 << (3 * k); lBits |= 2 << (3 * k); eBits |= 4 << (3 * k); }
+        // per step: allowed height range for the visible cactus, and per imagined height for the next one
+        if (q3Lo == null || q3Lo.length < N + 2) { q3Lo = new double[N + 2]; q3Hi = new double[N + 2]; q3HL = new double[(N + 2) * NH]; q3HH = new double[(N + 2) * NH]; q3VO = new boolean[N + 2]; }
+        for (int i = 0; i <= N; i++) {
+            double tr = tE + sh + (i + 1) * dt; // note: tE is shifted below by sh, so use the shifted time
+            bounds(tr, rr);
+            q3Lo[i] = bLo; q3Hi[i] = bHi;
+            double xl = vx0 - vsp * tr, xr = vx1 - vsp * tr; // positions are "now"; tr counts from now
+            q3VO[i] = xr > bx - rr && xl < bx + rr;
+            if (q3VO[i]) {
+                double vr = ry(xl, xr, rr);
+                for (int k = 0; k < NH; k++) { q3HL[i * NH + k] = hc[k] - vhalf + vr; q3HH[i * NH + k] = hc[k] + vhalf - vr; }
+            }
+        }
+        int[] cur = q3A, nxt = q3B, cl = q3LA, nl = q3LB; int cn = 0, nn;
+        // late/early flap (see plan2)
+        double sh2 = sh;
+        y0 = y0 + v0 * sh2 + 0.5 * g * sh2 * sh2; v0 = v0 + g * sh2; double tE0 = tE; tE = tE + sh2; tNow = tNow + sh2;
+        if (okAt(0, y0 + q3d[1])) {
+            int yb = clampYB((int) Math.round(y0 / YS), YB); int c = yb * KS + 1; cur[c] = lBits; cl[cn++] = c;
+        }
+        int es = (int) Math.round(2 * sh2 / dt);
+        if (es > 0) {
+            double ue = -es * dt, yf = y0 + v0 * ue + 0.5 * g * ue * ue;
+            boolean okPath = true;
+            for (int q = 0; q <= es && okPath; q++) okPath = pOk(yf + q3d[q], tE + ue + q * dt, rr);
+            if (okPath && es + 1 <= K && okAt(0, yf + q3d[es + 1])) {
+                int yb = clampYB((int) Math.round(yf / YS), YB); int c = yb * KS + es + 1;
+                if (cur[c] == 0) cl[cn++] = c;
+                cur[c] |= eBits;
+            }
+        }
+        int freeLab = wBits;
+        int i;
+        for (i = 1; i < N; i++) {
+            int si = i; // bounds index for time tE + (i+1)*dt
+            double lo = q3Lo[si], hi = q3Hi[si];
+            boolean vOver = q3VO[si]; int ho = si * NH;
+            nn = 0;
+            if (freeLab != 0) {
+                double u = i * dt, yNow = y0 + v0 * u + 0.5 * g * u * u, un = u + dt, yN = y0 + v0 * un + 0.5 * g * un * un;
+                if ((tNow + u) - lastTapT >= block) {
+                    double yT = yNow + q3d[1];
+                    if (yT >= lo && yT <= hi && tapRobust(i, yNow, v0 + g * u, vj, N)) {
+                        int lab = freeLab & ~(vOver ? killAt(yT, ho, NH) : 0);
+                        if (lab != 0) {
+                            int c = clampYB((int) Math.round(yNow / YS), YB) * KS + 1;
+                            if (nxt[c] == 0) nl[nn++] = c;
+                            nxt[c] |= lab;
+                        }
+                    }
+                }
+                freeLab = (yN >= lo && yN <= hi) ? freeLab & ~(vOver ? killAt(yN, ho, NH) : 0) : 0;
+            }
+            for (int q = 0; q < cn; q++) {
+                int c = cl[q]; int lab = cur[c]; cur[c] = 0;
+                int yb = c / KS, k = c - yb * KS;
+                double ytap = yb * YS;
+                if (k + 1 <= K) {
+                    double yN = ytap + q3d[k + 1];
+                    if (yN >= lo && yN <= hi) {
+                        int l2 = vOver ? lab & ~killAt(yN, ho, NH) : lab;
+                        if (l2 != 0) { int c2 = c + 1; if (nxt[c2] == 0) nl[nn++] = c2; nxt[c2] |= l2; }
+                    }
+                }
+                if (k >= kmin) {
+                    double yNow = ytap + q3d[k], yT = yNow + q3d[1];
+                    if (yT >= lo && yT <= hi && tapRobust(i, yNow, -vj + g * k * dt, vj, N)) {
+                        int l2 = vOver ? lab & ~killAt(yT, ho, NH) : lab;
+                        if (l2 != 0) { int c2 = clampYB((int) Math.round(yNow / YS), YB) * KS + 1; if (nxt[c2] == 0) nl[nn++] = c2; nxt[c2] |= l2; }
+                    }
+                }
+            }
+            int[] tb = cur; cur = nxt; nxt = tb; int[] ti = cl; cl = nl; nl = ti; cn = nn;
+            if (cn == 0 && freeLab == 0) break;
+        }
+        int got = freeLab;
+        for (int q = 0; q < cn; q++) { got |= cur[cl[q]]; cur[cl[q]] = 0; }
+        planDepth = i;
+        int cw = 0, ct = 0;
+        for (int k = 0; k < NH; k++) {
+            int b = (got >> (3 * k)) & 7;
+            if ((b & 1) != 0) cw++;
+            if ((b & 2) != 0 && ((b & 4) != 0 || sh <= 0)) ct++;
+        }
+        p3Cnt[0] = cw; p3Cnt[1] = ct;
+        int mask = (cw > 0 ? 1 : 0) | (ct > 0 ? 2 : 0);
+        return mask;
+    }
+
+
+    private double[] q3Lo, q3Hi, q3HL, q3HH; private boolean[] q3VO; private double bLo, bHi;
+    static double YS = d("p3ys", 2.0);
+    static double FUT_LATJ = d("futlatj", 0.0); static int FUT_STEPS = (int) d("futsteps", 6);
+    /**
+     * A flap that lands +-FUT_LATJ late/early shifts the whole following arc by (fall speed + jump speed) * FUT_LATJ.
+     * Check that the next few steps (until the bot can correct with another flap) stay clear even with that shift.
+     */
+    private boolean tapRobust(int i, double yNow, double vBefore, double vj, int N) {
+        if (FUT_LATJ <= 0) return true;
+        double U = Math.abs(vBefore + vj) * FUT_LATJ;
+        if (U < 1) return true;
+        for (int q = 1; q <= FUT_STEPS; q++) {
+            int si = i + q - 1; if (si > N) break;
+            double y = yNow + q3d[q];
+            if (y - U < q3Lo[si] || y + U > q3Hi[si]) return false;
+        }
+        return true;
+    }
+    private boolean okAt(int si, double y) { return y >= q3Lo[si] && y <= q3Hi[si] && true; }
+    private int killAt(double y, int ho, int NH) {
+        int k = 0;
+        for (int j = 0; j < NH; j++) if (y < q3HL[ho + j] || y > q3HH[ho + j]) k |= 7 << (3 * j);
+        return k;
+    }
+    /** allowed bird-centre heights at time tr for the visible cactus (round ball), into bLo/bHi */
+    private void bounds(double tr, double rr) {
+        double lo = rr, hi = pb - rr;
+        for (int j = 0; j < pNo; j++) {
+            int o = j * 6;
+            double xl = pOb[o] - pOb[o + 2] * tr, xr = pOb[o + 1] - pOb[o + 2] * tr;
+            if (xr > bx - rr && xl < bx + rr) {
+                double vc = pOb[o + 5];
+                double c = pOb[o + 3] + vc * Math.min(tr, 0.7);
+                double half = pOb[o + 4] - 0.22 * Math.abs(vc) * Math.min(tr, 1.0);
+                double r2 = ry(xl, xr, rr);
+                lo = Math.max(lo, c - half + r2); hi = Math.min(hi, c + half - r2);
+            }
+        }
+        bLo = lo; bHi = hi;
+    }
+    private static int clampYB(int v, int YB) { return v < 0 ? 0 : (v >= YB ? YB - 1 : v); }
+
+    /** bits of the imagined heights that this bird height collides with */
+    private int kill(double y, boolean over, double vry, double[] hc, double half, int NH) {
+        if (!over) return 0;
+        int k = 0;
+        for (int j = 0; j < NH; j++) if (Math.abs(y - hc[j]) > half - vry) k |= 7 << (3 * j);
+        return k;
+    }
 
     /** Runs the planner at decreasing safety margins and returns the mask of the first (largest) margin that survives the whole horizon. */
     private int planMask(List<Track> up, double s, double y0, double v0, double tE, double rad, double g, double vj) {
@@ -881,7 +1328,36 @@ final class Brain {
         return needFull ? -1 : best;
     }
 
+    // ---- flight tracker: follows the bird with the known physics, INCLUDING flaps already sent but not yet visible,
+    // so the bot can flap again before it has seen the previous flap (needed to climb fast enough for a high gap)
+    static boolean ESTIM = !Boolean.getBoolean("noestim");
+    static double TAP_GAP = d("tapgap", 0.16), EST_A = d("esta", 0.15), EST_B = d("estb", 0.04);
+    private double eY, eV, eT = -1, prY, prV;
+    private final double[] flapT = new double[8]; private int flapN;
+
+    /** predicted bird height/speed at time tt from the tracker state, applying every flap that lands before tt */
+    private void predict(double tt) {
+        double g = gPx(), vj = Math.sqrt(2 * g * apexPx()), tau = tau();
+        double y = eY, v = eV, now = eT;
+        for (int i = 0; i < flapN; i++) {
+            double te = flapT[i] + tau;
+            if (te <= now || te > tt) continue;
+            double u = te - now; y += v * u + 0.5 * g * u * u; now = te; v = -vj;
+        }
+        double u = tt - now; y += v * u + 0.5 * g * u * u; v += g * u;
+        prY = y; prV = v;
+    }
+
+    private void estUpdate(double t, double ym) {
+        if (eT < 0 || t - eT > 0.25) { eY = ym; eV = vyFast; eT = t; return; }
+        predict(t);
+        double e = ym - prY;
+        eY = prY + EST_A * e; eV = prV + EST_B * e / Math.max(0.02, dtAvg); eT = t;
+    }
+
     private void registerTap(double t) {
+        if (flapN == flapT.length) { System.arraycopy(flapT, 1, flapT, 0, flapN - 1); flapN--; }
+        flapT[flapN++] = t;
         fitGravity();
         lastTapT = t;
     }

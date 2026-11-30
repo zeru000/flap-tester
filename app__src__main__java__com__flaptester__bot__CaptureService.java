@@ -203,7 +203,15 @@ public class CaptureService extends Service {
                     px[o + x] = ((rowBuf[i] & 255) << 16) | ((rowBuf[i + 1] & 255) << 8) | (rowBuf[i + 2] & 255);
                 }
             }
+            // use the moment the frame was SHOWN (image timestamp, monotonic clock), not when it reached us:
+            // delivery delays vary from frame to frame and would look like noisy bird speed / tap delay
             double t = now();
+            long shown = img.getTimestamp();
+            if (shown > 0) {
+                double age = (System.nanoTime() - shown) / 1e9;
+                if (age >= 0 && age < 0.25) t -= age;
+            }
+            if (t <= lastFrameT) t = lastFrameT + 0.001;
             int diff = 0, n = 0;
             for (int i = 0; i < px.length; i += 13) {
                 n++;

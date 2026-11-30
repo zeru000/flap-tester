@@ -41,9 +41,18 @@ public class Sim {
   double cen(double[] p) { return p[1] + p[3] * Math.sin(6.2832 * p[4] * t + p[5]); }
 
   void step(double dt) {
-    t += dt;
-    for (int i = pendingTaps.size() - 1; i >= 0; i--) if (pendingTaps.get(i) <= t) { vy = -Math.sqrt(2 * G * APEX); pendingTaps.remove(i); }
-    vy += G * dt; y += vy * dt;
+    // exact flight: free-fall arcs between taps, each tap applied at its exact moment inside this frame
+    double t0 = t; t += dt;
+    double now = t0;
+    while (true) {
+      double nextTap = 1e18; int ni = -1;
+      for (int i = 0; i < pendingTaps.size(); i++) if (pendingTaps.get(i) <= t && pendingTaps.get(i) < nextTap) { nextTap = pendingTaps.get(i); ni = i; }
+      double until = ni >= 0 ? Math.max(now, nextTap) : t;
+      double u = until - now;
+      y += vy * u + 0.5 * G * u * u; vy += G * u; now = until;
+      if (ni < 0) break;
+      vy = -Math.sqrt(2 * G * APEX); pendingTaps.remove(ni);
+    }
     double spNow = SPEED * (1 + SRAMP * Math.min(1.0, passes / 30.0));
     for (double[] p : pipes) p[0] -= spNow * dt;
     if (pipes.get(0)[0] < -0.2 * W) { double last = pipes.get(pipes.size() - 1)[0]; pipes.remove(0); double[] np = newPipe(last + SPACING); spawnEmoji(pipes.get(pipes.size() - 1), np); pipes.add(np); }
@@ -125,7 +134,10 @@ public class Sim {
       int n = r.length; double first = 0, last = 0; int mx = 0;
       for (int i = 0; i < n; i++) { if (i < 20) first += r[i]; if (i >= n - 20) last += r[i]; mx = (int) Math.max(mx, r[i]); }
       System.out.println("   causes " + CAUSES); CAUSES.clear();
+      if (Brain.planCalls > 0) System.out.printf("   planner: %.2f ms per call, %d calls, plan3 ok %d fail %d%n", Brain.planNs / 1e6 / Brain.planCalls, Brain.planCalls, Brain.p3ok, Brain.p3fail);
       double es = 0; for (int e : EMOS) es += e; double ps = 0; for (double q : r) ps += q;
+      int over2k = 0; for (int i = 0; i < n && i < EMOS.size(); i++) if ((r[i] + EMOS.get(i)) * 10 >= 2000) over2k++;
+      System.out.println("   runs>=2000pts " + over2k + " of " + n);
       System.out.printf("phys g=%.1f apex=%.2f lat=%.2f : runs=%d avg first20=%.1f last20=%.1f max=%d | cactus/run=%.1f emoji/run=%.1f total10=%.1f%n", p[0], p[1], p[2], n, first / Math.min(20, n), last / Math.min(20, n), mx, ps / Math.max(1, n), es / Math.max(1, n), (ps + es) / Math.max(1, n)); EMOS.clear();
     }
   }
