@@ -68,7 +68,7 @@ public class CaptureService extends Service {
     private boolean wasRunning;
     private long runStartWall;
     private long lastUi;
-    private boolean overlayOn;
+    private boolean overlayOn, debugOn;
     private int[] ignore;
     private String lastStatus = "";
 
@@ -108,6 +108,8 @@ public class CaptureService extends Service {
     private void setup(int code, Intent data) {
         prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
         overlayOn = prefs.getBoolean("overlay", false);
+        debugOn = prefs.getBoolean("debugOverlay", false);
+        Pilot.VIZ = debugOn; // the planner only keeps its planned path / predicted gap when the drawing is on
 
         DisplayMetrics dm = new DisplayMetrics();
         DisplayManager dmg = (DisplayManager) getSystemService(Context.DISPLAY_SERVICE);
@@ -249,6 +251,10 @@ public class CaptureService extends Service {
         }
 
         int act = brain.onFrame(res, t, frameStatic);
+        if (debugOn) {
+            TapService dts = TapService.instance;
+            if (dts != null) dts.showDebug(Pilot.snapshot(res, brain.pilot, t), realW / (float) w, realH / (float) h);
+        }
 
         if (brain.running) {
             restartStreak = 0;
@@ -345,7 +351,7 @@ public class CaptureService extends Service {
         try { if (thread != null) thread.quitSafely(); } catch (Throwable ignored) { }
         display = null; reader = null; projection = null;
         TapService ts = TapService.instance;
-        if (ts != null) ts.hideOverlay();
+        if (ts != null) { ts.hideOverlay(); ts.hideDebug(); }
         stopForeground(true);
     }
 

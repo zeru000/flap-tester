@@ -9,6 +9,31 @@ An Android app that plays a Flappy-Bird-style game (desert theme, cactus pipes, 
 3. Install `app-debug.apk` on the phone. Allow screen capture and turn on the app's Accessibility service.
 4. Open the game. The bot starts once it sees the bird.
 
+## Update 4 (1 Dec 2026): new pilot, any-skin vision, presses "Play again" by itself
+
+**Keeps playing until you stop it.** On the new game-over screen ("You helped the group fly ... meters") the big
+"Play again" label made the button invisible to the bot, so it tapped a fallback spot (the leaderboard row) and then
+paused. The button finder now handles that screen: tested on your screenshot, on all 4 774 gameplay frames of the
+8.53 PM video (no false alarms) and on the older video. In a 10-minute test session it pressed "Play again" after all
+17 games (0 stuck).
+
+**New pilot (`Pilot.java`) decides every flap.** Built from the 8.53 PM gameplay video (score 0 -> 1 320):
+- moving cactus gaps (they start at ~300 points, exactly where the old bot stalled) are perfect waves: 0.315 per second,
+  +-0.048 of the screen height. The pilot predicts them, including how unsure it still is about a new one.
+- plans every flap / no-flap choice ~2 s ahead, weighing the risk of touching each cactus edge.
+- detects the exact moment each flap shows on screen and learns gravity, flap height and tap delay from it.
+
+**Vision now sees any bird skin** (grey face in a white ring, as in the video): bird found in 99 % of frames (was 4 %),
+cactus gap edges within ~2.5 px (top edge was wrong in 55 % of frames: score banner text, pale sky, dark shadow bands).
+
+**New toggle: "Show what the bot sees"** (on the app screen, takes effect at the next Start). Draws over the game:
+cyan box = bird it found, red lines = cactus gap edges it found (dashed = guessed), blue lines = where it expects the
+gap to be when the bird arrives, magenta line + dots = the flight path and flaps it plans. The colours are ones the
+bot's own vision ignores, because the screen capture records the drawing too. Leave it off for record attempts.
+
+Simulator built from the video, realistic phone noise (tap delay 85 +- 30 ms): see the PR for the latest numbers.
+**Not yet tested on the real phone** - please send a run log after 20+ runs.
+
 ## Status (30 Nov 2026, update 3): NOT yet at the 2 000-point goal
 
 Target set by the owner: the bot should score **more than 2 000** before it is installed again.
@@ -111,7 +136,8 @@ Tip: one lucky run sets the high score, so leaving the bot running for hours rai
 | File | What it does |
 |---|---|
 | `app__src__main__java__com__flaptester__bot__Vision.java` | Reads one screenshot: cactus gaps, bird (orange detector + any-colour ring detector), emoji pickups, Play-again button |
-| `..._Brain.java` | Tracks the bird and cactus, learns physics, decides tap / no tap (centre rule + planner) |
+| `..._Brain.java` | Run tracking, scoring, log, start/restart taps; hands every flap decision to Pilot |
+| `..._Pilot.java` | Update 4 controller: moving-gap prediction, 2 s risk planner, flap-moment detection |
 | `..._Params.java` | Learned values saved on the phone |
 | `..._CaptureService.java` | Screen capture loop, run log (`runs.csv`) |
 | `..._TapService.java` | Taps via Accessibility |

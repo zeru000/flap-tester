@@ -22,6 +22,7 @@ public class TapService extends AccessibilityService {
 
     private final Handler main = new Handler(Looper.getMainLooper());
     private TextView overlay;
+    private DebugOverlay debug;
 
     @Override
     protected void onServiceConnected() {
@@ -46,6 +47,7 @@ public class TapService extends AccessibilityService {
     public boolean onUnbind(android.content.Intent intent) {
         instance = null;
         hideOverlay();
+        hideDebug();
         return super.onUnbind(intent);
     }
 
@@ -110,6 +112,48 @@ public class TapService extends AccessibilityService {
                         wm.addView(overlay, lp);
                     }
                     overlay.setText(text);
+                } catch (Throwable ignored) { }
+            }
+        });
+    }
+
+    /** Debug drawing over the whole screen (bird box, gap edges, predicted gap, planned path). Not touchable. */
+    void showDebug(final Pilot.Viz v, final float scaleX, final float scaleY) {
+        main.post(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    if (debug == null) {
+                        WindowManager wm = (WindowManager) getSystemService(WINDOW_SERVICE);
+                        debug = new DebugOverlay(TapService.this);
+                        WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
+                                WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT,
+                                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                                        | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                                        | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+                                        | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                                PixelFormat.TRANSLUCENT);
+                        lp.gravity = Gravity.TOP | Gravity.START;
+                        if (android.os.Build.VERSION.SDK_INT >= 28)
+                            lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+                        wm.addView(debug, lp);
+                    }
+                    debug.set(v, scaleX, scaleY);
+                } catch (Throwable ignored) { }
+            }
+        });
+    }
+
+    void hideDebug() {
+        main.post(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    if (debug != null) {
+                        ((WindowManager) getSystemService(WINDOW_SERVICE)).removeView(debug);
+                        debug = null;
+                    }
                 } catch (Throwable ignored) { }
             }
         });
