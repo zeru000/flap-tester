@@ -9,6 +9,21 @@ An Android app that plays a Flappy-Bird-style game (desert theme, cactus pipes, 
 3. Install `app-debug.apk` on the phone. Allow screen capture and turn on the app's Accessibility service.
 4. Open the game. The bot starts once it sees the bird.
 
+## Update 5 (1 Dec 2026): fewer false balls, tilted cacti measured correctly
+
+Vision fixes found while running the same bot on an iPhone (same game). On 637 frames of the 8.53 PM video the bot
+now finds the ball in 615 of 619 gameplay frames (was 604). In all 28 frames where its answer changed, the new one is right:
+- **No more "balls" on cactus caps and coins.** The round cracked caps and gold coins sometimes passed for the ball, so
+  the pilot planned around a ball ~100 px away from the real one. A ball can't be inside a cactus, so those spots are
+  now skipped, and once the ball's size is known, much smaller orange blobs are ignored.
+- **Learned ball picture.** When the outline test fails (pale ball on a pale sky, ball next to a "+10"), the bot
+  searches for the ball's own picture, learned from the frames where it was sure.
+- **Tilted cacti** (later in the game) are measured at their lowest point instead of their middle, which sat up to
+  ~150 px off.
+
+The pilot's planning is unchanged (new tuning knobs are added but left at neutral). Simulator with realistic phone
+noise, 120 games: ~140 cacti on average (~1 650 points); about a third of rounds pass 2 000 points.
+
 ## Update 4 (1 Dec 2026): new pilot, any-skin vision, presses "Play again" by itself
 
 **Keeps playing until you stop it.** On the new game-over screen ("You helped the group fly ... meters") the big

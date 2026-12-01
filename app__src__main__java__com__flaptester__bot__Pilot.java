@@ -45,7 +45,9 @@ final class Pilot {
     // physics in px / s
     double g() { return P.gFrac * h; }
     double V() { return Math.sqrt(2 * P.gFrac * P.apexFrac) * h; }
-    double L() { return P.latency; }
+    // the phone coach's knobs (Coach.swift); neutral values leave the planner unchanged
+    double padTop = 0, padBot = 0, sigScale = 1, tapShift = 0, moveScale = 1;
+    double L() { return P.latency + tapShift; }
 
     // ---- run state ----
     boolean running; double lastSeen = -1, runStart; int score;
@@ -100,12 +102,12 @@ final class Pilot {
     /** effect times (nominal) of taps that have not shown yet */
     // taps sent but whose flap has not been seen yet (decision times); the flap moment is detected from the frames
     final List<Double> unconfirmed = new ArrayList<>();
-    static double FLAP_DET = d("p.flapdet", 5.0); static boolean CLEAN_SEG = !Boolean.getBoolean("p.noclean");   // px above the free-fall curve that confirms a flap
+    static double FLAP_DET = d("p.flapdet", 5.0), LOST_TAP = d("p.losttap", 0.30); static boolean CLEAN_SEG = !Boolean.getBoolean("p.noclean");   // px above the free-fall curve that confirms a flap
     void updateBird(double t, double y) {
         double V = V(), g = g();
         while (!unconfirmed.isEmpty()) {
             double tp = unconfirmed.get(0);
-            if (t - tp > 0.30) { unconfirmed.remove(0); continue; }        // never showed (lost tap)
+            if (t - tp > LOST_TAP) { unconfirmed.remove(0); continue; }    // never showed (lost tap)
             if (!fitOk || t - tp < 0.015) break;
             double yOld = yFit(t);
             if (y > yOld - FLAP_DET) break;                                   // still on the old curve
@@ -400,7 +402,7 @@ final class Pilot {
         for (int m = 0; m <= N; m++) { double s = m * DT; arc[m] = -V * s + 0.5 * g * s * s; }
         if (bk == null || bk.length < NS + 1) bk = new int[NS + 1];
         for (int m = 0; m <= N; m++) bk[m] = bucket(-V + g * m * DT);
-        double sig0 = SIG0 * h, sig1 = SIG1 * h;
+        double sig0 = SIG0 * h * sigScale, sig1 = SIG1 * h * sigScale;
         int nT = tracks.size();
         double[] tops = new double[nT + 1], bots = new double[nT + 1], sg = new double[nT + 1];
         for (int i = 0; i <= N; i++) {
@@ -411,8 +413,8 @@ final class Pilot {
                 double x = tr.xc - sp * (ti - tr.t), dx = Math.abs(bx - x) - hw;
                 if (dx >= R) continue;
                 double ry = dx <= 0 ? R : Math.sqrt(Math.max(0, R * R - dx * dx)), c = gapCentre(tr, ti);
-                tops[k] = c - tr.size / 2 + ry; bots[k] = c + tr.size / 2 - ry;
-                sg[k] = Math.sqrt(sig * sig + (tr.moving ? sq(MOVE_SIG * h * ahead) : 0) + (tr.unsure ? sq(UNSURE_SIG * h) : 0) + sq(mixSpread(tr, ti)));
+                tops[k] = c - tr.size / 2 + ry + padTop * h; bots[k] = c + tr.size / 2 - ry - padBot * h;
+                sg[k] = Math.sqrt(sig * sig + (tr.moving ? sq(MOVE_SIG * moveScale * h * ahead) : 0) + (tr.unsure ? sq(UNSURE_SIG * h) : 0) + sq(mixSpread(tr, ti)));
                 k++;
             }
             fillRow(Cst, i, lo, hi, sig, tops, bots, sg, k);
