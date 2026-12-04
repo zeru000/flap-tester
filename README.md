@@ -9,6 +9,26 @@ An Android app that plays a Flappy-Bird-style game (desert theme, cactus pipes, 
 3. Install `app-debug.apk` on the phone. Allow screen capture and turn on the app's Accessibility service.
 4. Open the game. The bot starts once it sees the bird.
 
+## Update 6 (4 Dec 2026): taps no longer wait for late frames, correct flap height
+
+Built from "Run log 3" (6 runs, 120-610 points). That log showed the game on this phone is much harder than the old
+video the simulator copied: gaps shrink from 0.29 to 0.19 of the screen height by cactus 24 (video: 0.365 to 0.245),
+and the speed reaches 0.60-0.65. The simulator is now matched to the log (it averages 36 cacti with the Update 5 bot;
+the phone averaged ~33), and the "~1 650 points" quoted for Update 5 was for the old, easier game.
+- **Taps no longer wait for the next frame.** About 1 frame in 10 arrives 50-300 ms late on this phone, and the bot
+  could not tap until it came. In the simulator, removing those hiccups alone took the bot from 47 to 119 cacti. The
+  pilot now says when it plans to tap next, and a separate timer thread fires that tap if no newer frame has been
+  handled by then. Planning also counts on the next frame sometimes being late.
+- **Correct flap height.** The bot placed each flap using its assumed flap height, then learned the flap height from
+  that placement: a loop that drifted (0.079 of the screen learned, 0.068 real). It now finds the flap moment where the
+  fall before it and the rise after it meet.
+- **Less work per frame.** The old planner still ran on every frame only to fill log fields; it is skipped now, which
+  leaves more time for vision and the pilot (fewer late frames).
+
+Phone-matched simulator, the same 180 games for each: Update 5 bot 35.7 cacti on average (~360 points), Update 6
+80.7 (~810 points, best 380 cacti). 4 000 points is not reached yet. The run log now ends with "timerTaps=N", the number
+of taps the timer fired.
+
 ## Update 5 (1 Dec 2026): fewer false balls, tilted cacti measured correctly
 
 Vision fixes found while running the same bot on an iPhone (same game). On 637 frames of the 8.53 PM video the bot

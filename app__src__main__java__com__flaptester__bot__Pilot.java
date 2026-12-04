@@ -58,6 +58,11 @@ final class Pilot {
     double prevA, prevB, prevT0; boolean prevOk;           // previous segment, for physics learning
     double ballR = -1;
     double lastBtn = -10; double lastFrameT = -1, frameDt = 1 / 28.0;
+    /** Update 6: when the plan is to wait, the moment it means to tap next (absolute time, NaN = none). The phone fires it
+     *  from a timer if no new frame has arrived by then, so a late frame no longer delays the tap. */
+    double nextTapAt = Double.NaN; int kSched = -1;
+    /** Update 6: share of late frames (phone hiccups) and their typical length; waiting a frame can mean waiting this long */
+    double stallFrac = 0, stallDt = 0.08; static double STALL_W = d("p.stallw", 1.0);
 
     static final class Track {
         double xc, xt, vx, t, t0fit; int id; double hw; boolean wOk;
@@ -85,6 +90,7 @@ final class Pilot {
         }
         if (!running) startRun(t);
         if (lastFrameT > 0 && t - lastFrameT < 0.2) frameDt += 0.05 * ((t - lastFrameT) - frameDt);
+        if (lastFrameT > 0 && t - lastFrameT < 1.0) { double dd = t - lastFrameT; boolean st = dd > Math.max(0.05, 1.5 * frameDt); stallFrac += 0.02 * ((st ? 1 : 0) - stallFrac); if (st) stallDt += 0.1 * (Math.min(0.3, dd) - stallDt); }
         lastFrameT = t;
         lastSeen = t;
         if (r.br > 0) ballR = ballR < 0 ? r.br : ballR * 0.95 + r.br * 0.05;
@@ -126,8 +132,9 @@ final class Pilot {
             }
             double te = 0.5 * (lo + hi);
             unconfirmed.remove(0);
-            if (LEARN_ON && LEARN_LAT) { double lat = te - tp; if (lat > 0.01 && lat < 0.25) { nLat++; double lr = nLat < 10 ? 0.3 : 0.08; P.latency += lr * (lat - P.latency); latDev += (Math.abs(lat - P.latency) - latDev) * 0.1; } }
-            if (fitOk && birdS.size() >= 6 && segT0 > 0) { prevA = fitA; prevB = fitB; prevT0 = segT0; prevOk = true; learnFromSegments(te); } else prevOk = false;
+            if (LEARN_ON && LEARN_LAT && (!MEET || nMeet < 5)) { double lat = te - tp; if (lat > 0.01 && lat < 0.25) { nLat++; double lr = nLat < 10 ? 0.3 : 0.08; P.latency += lr * (lat - P.latency); latDev += (Math.abs(lat - P.latency) - latDev) * 0.1; } }
+            if (fitOk && birdS.size() >= 6 && segT0 > 0) { prevA = fitA; prevB = fitB; prevT0 = segT0; prevOk = true; learnFromSegments(te); } else { prevOk = false; pfOk = false; }
+            pfTap = tp;
             double y0 = yFit(te);
             segT0 = te; birdS.clear(); fitA = y0; fitB = -V; fitC = 0.5 * g; fitOk = true; priorA = y0; priorB = -V; flapsSeen.add(te);
             break;
@@ -183,6 +190,7 @@ final class Pilot {
             if (gm > 0.3 && gm < 4) P.gFrac += lr * (gm - P.gFrac);
         }
         // velocity at the segment start (just after previous flap) => V (only when segment started with a flap)
+        if (MEET) { learnMeet(teNom, lr); return; }
         if (prevOk) {
             double v0 = c[1] / h; // h/s at t0 (first sample after the flap)
             double vAtFlap = v0 - P.gFrac * (t0 - prevT0);
@@ -190,6 +198,36 @@ final class Pilot {
             if (Vm > 0.1 && Vm < 1.5) { double apex = Vm * Vm / (2 * P.gFrac); P.apexFrac += lr * (apex - P.apexFrac); }
         }
     }
+    /** Update 6: flap moment = where the fall before a flap and the rise after it meet (both fitted with the learned g).
+     *  The old way placed the flap using the assumed flap speed, then learned the flap speed from that place: a loop that
+     *  drifted (rise learned 0.079 h when the true value was 0.068 h in the phone-matched simulator). */
+    static boolean MEET = !Boolean.getBoolean("p.nomeet");
+    double pfA, pfB, pfEnd, pfTap = -1; boolean pfOk; int nMeet;
+    void learnMeet(double teNom, double lr) {
+        // 2-parameter fit of the segment just closed, curvature fixed to the learned g: y = A + B (t - segT0) + g/2 (t - segT0)^2
+        double gC = 0.5 * g(), T0 = segT0; double sw = 0, ss = 0, sss = 0, sy = 0, ssy = 0;
+        for (double[] q : birdS) { double u = q[0] - T0, z = q[1] - gC * u * u; sw++; ss += u; sss += u * u; sy += z; ssy += u * z; }
+        double det = sw * sss - ss * ss; if (sw < 6 || Math.abs(det) < 1e-12) { pfOk = false; return; }
+        double B1 = (sw * ssy - ss * sy) / det, A1 = (sy - B1 * ss) / sw;
+        double tapPrev = pfTap;
+        if (pfOk && Math.abs(pfEnd - T0) < 1e-9) {
+            // previous segment in the same time origin T0: y = pfA + pfB (t - P0) + gC (t - P0)^2, P0 = its start; written around T0
+            double d = T0 - pfP0, A0 = pfA + pfB * d + gC * d * d, B0 = pfB + 2 * gC * d;
+            if (Math.abs(B1 - B0) > 1e-6) {
+                double u = (A0 - A1) / (B1 - B0);              // same curvature: the difference is a straight line
+                if (Math.abs(u) < 0.12) {
+                    double Vm = -(B1 + 2 * gC * u) / h, vBefore = (B0 + 2 * gC * u) / h;
+                    if (Vm > 0.1 && Vm < 1.5 && vBefore > -0.2) {
+                        nMeet++;
+                        double apex = Vm * Vm / (2 * P.gFrac); P.apexFrac += lr * (apex - P.apexFrac);
+                        if (LEARN_LAT && tapPrev > 0) { double lat = T0 + u - tapPrev; if (lat > 0.01 && lat < 0.25) { nLat++; double l2 = nMeet < 10 ? 0.3 : 0.08; P.latency += l2 * (lat - P.latency); latDev += (Math.abs(lat - P.latency) - latDev) * 0.1; } }
+                    }
+                }
+            }
+        }
+        pfA = A1; pfB = B1; pfP0 = T0; pfEnd = teNom; pfOk = true;
+    }
+    double pfP0;
     static double[] solve3(double[][] A, double[] b) {
         double[][] m = new double[3][4];
         for (int i = 0; i < 3; i++) { System.arraycopy(A[i], 0, m[i], 0, 3); m[i][3] = b[i]; }
@@ -354,6 +392,8 @@ final class Pilot {
     // ------------------------------------------------------------------ planner
     double[] Cst; float[] Vf; int NY, NS; double[] arc; double[] cumArc;
 
+    /** a tap fired by the phone's timer (nextTapAt reached with no newer frame): book it like a planned tap */
+    void timerTap(double t) { taps.add(t); unconfirmed.add(t); nextTapAt = Double.NaN; }
     int decide(double t) {
         long t0n = System.nanoTime();
         int act = plan(t);
@@ -444,6 +484,7 @@ final class Pilot {
         }
         lastInfo = String.format(java.util.Locale.US, "y=%.0f v=%.0f N=%d tap=%.3f wait=%.3f", y, v, N, cTap, cWait);
         int act = cTap < cWait ? TAP : NONE;
+        nextTapAt = (!img && act == NONE && kSched > 0) ? tNow + kSched * DT : Double.NaN;
         if (VIZ) computeViz(tNow, act == TAP, N, sp, hw, R, bx);
         return act;
     }
@@ -580,20 +621,24 @@ final class Pilot {
     double[] options(int N) {
         double g = g(), V = V(), mid = TERM_MID * h, R = RSt;
         int kWait = Math.max(1, (int) Math.ceil(frameDt / DT - 0.15));
+        int kStall = Math.max(kWait, (int) Math.ceil(stallDt / DT - 0.15)); double q = Math.min(0.5, STALL_W * stallFrac), bestStall = Double.MAX_VALUE; double bestSched = Double.MAX_VALUE; kSched = -1;
         double y = ySt, v = vSt;
         double bestWait = Double.MAX_VALUE, tap = Double.MAX_VALUE, acc = 0;
         for (int k = 0; k <= N; k++) {
             double s = k * DT, yk = y + v * s + 0.5 * g * s * s;
             if (k > 0) acc += cAt(k, yk, v + g * s);
-            if (k > 0 && acc >= bestWait) break;
+            if (k > 0 && acc >= bestWait && acc >= bestStall) break;
             boolean flapAllowed = lastFlapSt < 0 || t1St + s - lastFlapSt >= MIN_FLAP_GAP - 1e-6;
             if (!flapAllowed) continue;
             double val = acc + FLAP_COST + vfAt(k, yk);
             if (k == 0) { if (LATJ > 0) val = Math.max(val, Math.max(flapShifted(y, v, -LATJ, N, R), flapShifted(y, v, LATJ, N, R))); tap = val; }
             else if (k >= kWait && val < bestWait) bestWait = val;   // a flap before the next frame can't happen
+            if (k >= kStall && val < bestStall) bestStall = val;     // ... or before a late frame
+            if (k >= kWait && val <= bestWait && val < bestSched) { bestSched = val; kSched = k; }
         }
-        { double tot = 0; for (int k = 1; k <= N; k++) { double sk = k * DT; tot += cAt(k, y + v * sk + 0.5 * g * sk * sk, v + g * sk); if (tot >= bestWait) break; }
-          double s = N * DT; tot += term(y + v * s + 0.5 * g * s * s, v + g * s, mid); if (tot < bestWait) bestWait = tot; }
+        { double tot = 0; for (int k = 1; k <= N; k++) { double sk = k * DT; tot += cAt(k, y + v * sk + 0.5 * g * sk * sk, v + g * sk); if (tot >= bestWait && tot >= bestStall) break; }
+          double s = N * DT; tot += term(y + v * s + 0.5 * g * s * s, v + g * s, mid); if (tot < bestWait) { bestWait = tot; kSched = -1; } if (tot < bestStall) bestStall = tot; }
+        if (q > 0 && bestStall < Double.MAX_VALUE) bestWait = (1 - q) * bestWait + q * bestStall;
         return new double[]{tap, bestWait};
     }
     double term(double yE, double vE, double mid) {

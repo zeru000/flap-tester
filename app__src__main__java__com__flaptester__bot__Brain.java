@@ -160,7 +160,7 @@ final class Brain {
                     estV += gPx() * dt;
                     estT = t;
                     birdY = estY; vyFast = estV;
-                    return control(t, r);
+                    return pilot != null ? NONE : control(t, r);   // Update 6: Pilot flies; the old planner only cost CPU
                 }
             }
             return NONE;
@@ -177,7 +177,7 @@ final class Brain {
         trackPhysics(t);
         if (ESTIM) estUpdate(t, birdY);
         estT = t; estY = birdY; estV = vyFast;
-        return control(t, r);
+        return pilot != null ? NONE : control(t, r);   // Update 6: Pilot flies; the old planner only cost CPU
     }
 
     double speedWps() { return speed > 0 ? speed / w : 0; }
