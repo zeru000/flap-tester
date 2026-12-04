@@ -64,7 +64,10 @@ final class Vision {
 
     static boolean isGreen(int r, int g, int b) {
         // b must be clearly below g: otherwise the light-blue / pale-green daytime sky counts as 'cactus'
-        return g > 38 && b * 100 < g * 92 && g - b > 16 && g * 100 > r * 104 && g - r > 8;
+        // min(r,b) < 190: pale mint daytime sky (235,248,222) is not cactus (cactus 99th pct min(r,b) = 154)
+        if (g > 38 && b * 100 < g * 92 && g - b > 16 && g * 100 > r * 104 && g - r > 8 && Math.min(r, b) < 190) return true;
+        // shaded bands on the cactus at night / dusk, e.g. (28,39,25): dark but clearly green-dominant
+        return g >= 24 && g < 100 && g * 100 > r * 118 && g * 100 > b * 122 && g - Math.max(r, b) >= 6;
     }
 
     static boolean isGold(int r, int g, int b) {
@@ -149,10 +152,22 @@ final class Vision {
             res.obstacles.add(buildObstacle(start, end, pb, minRun, touchesEdge));
         }
 
-        findBird(res, rgb, w, h, pb);
-        // other ball skins (blue, purple, black ...): the orange test above fails, so find the ball by its white outline ring
-        if (RING_ONLY) res.birdFound = false; // test switch
-        if (!res.birdFound) findBirdRing(res, rgb, pb, lastBy);
+        // Once the ball has proved to be a ringed ball (ring size locked), the ring detector goes first: the orange test
+        // also fires on the yellow "+10" pop-ups and on-screen buttons, which made the ball jump 200 px between frames.
+        if (ringRLocked > 0 && !RING_ONLY) {
+            findBirdRing(res, rgb, pb, lastBy);
+            if (!res.birdFound) findBirdTemplate(res, rgb, pb, lastBy);
+            if (!res.birdFound) {   // fallback, but not something far smaller than the known ball (gold coins on cactus caps)
+                findBird(res, rgb, w, h, pb);
+                if (res.birdFound && res.br < 0.8f * ringRLocked) { res.birdFound = false; res.bx = 0; res.by = 0; res.br = 0; }
+            }
+        }
+        else {
+            findBird(res, rgb, w, h, pb);
+            // other ball skins (blue, purple, black ...): the orange test above fails, so find the ball by its white outline ring
+            if (RING_ONLY) res.birdFound = false; // test switch
+            if (!res.birdFound) findBirdRing(res, rgb, pb, lastBy);
+        }
         findPickups(res, pb);
         findPlayAgain(rgb, res, pb);
         return res;
@@ -214,8 +229,14 @@ final class Vision {
         }
     }
 
-    /** Looks for a wide black rounded button in the lower half (the game-over 'Play again' button). */
-    private void findPlayAgain(int[] rgb, Result res, int pb) {
+    /**
+     * Looks for the wide black rounded 'Play again' button in the lower half of the game-over screen.
+     * Rows through its white label (bigger on newer versions of the screen) or its rounded corners can be only
+     * ~70 % dark, so single rows only need to be half dark; short light gaps are bridged and the whole band is
+     * then checked: 0.03-0.12 h tall, >= 70 % dark on average, near-pure black, light rows above and below.
+     */
+    /** ORIGINAL app version (kept for regression tests, -Dbtnv1=true). Looks for a wide black rounded button in the lower half (the game-over 'Play again' button). */
+    private void findPlayAgainV1(int[] rgb, Result res, int pb) {
         int y0 = (int) (h * 0.50f), runStart = -1;
         int xa = (int) (w * 0.15f), xb = (int) (w * 0.85f);
         for (int y = y0; y <= pb; y++) {
@@ -233,6 +254,40 @@ final class Vision {
             else if (runStart >= 0) {
                 int len = y - runStart;
                 if (len >= 0.03f * h && len <= 0.12f * h) {
+                    res.btnX = w * 0.5f;
+                    res.btnY = runStart + len * 0.5f;
+                    return;
+                }
+                runStart = -1;
+            }
+        }
+    }
+
+    static boolean BTN_V1 = Boolean.getBoolean("btnv1");
+    static float BTN_ROW = 0.5f, BTN_MEAN = 0.7f;
+    private void findPlayAgain(int[] rgb, Result res, int pb) {
+        if (BTN_V1) { findPlayAgainV1(rgb, res, pb); return; }
+        int y0 = (int) (h * 0.50f);
+        int xa = (int) (w * 0.15f), xb = (int) (w * 0.85f);
+        int n = 0; for (int x = xa; x < xb; x += 3) n++;
+        float[] frac = new float[pb + 1];
+        for (int y = y0; y < pb; y++) {
+            int dark = 0;
+            for (int x = xa; x < xb; x += 3) {
+                int p = rgb[y * w + x];
+                if (((p >> 16) & 255) < 40 && ((p >> 8) & 255) < 40 && (p & 255) < 40) dark++;
+            }
+            frac[y] = dark / (float) n;
+        }
+        int runStart = -1, lastOn = -1;
+        for (int y = y0; y <= pb; y++) {
+            boolean on = y < pb && frac[y] >= BTN_ROW;
+            if (on) { if (runStart < 0) runStart = y; lastOn = y; continue; }
+            if (runStart >= 0 && (y - lastOn > 3 || y == pb)) {
+                int len = lastOn - runStart + 1;
+                float mean = 0; for (int k = runStart; k <= lastOn; k++) mean += frac[k]; mean /= len;
+                boolean lightAbove = runStart - 3 >= y0 && frac[runStart - 3] < 0.2f, lightBelow = lastOn + 3 >= pb || frac[lastOn + 3] < 0.2f;
+                if (len >= 0.03f * h && len <= 0.12f * h && mean >= BTN_MEAN && lightAbove && lightBelow) {
                     res.btnX = w * 0.5f;
                     res.btnY = runStart + len * 0.5f;
                     return;
@@ -261,7 +316,9 @@ final class Vision {
         return dark > n * 0.85f;
     }
 
+    static float TEXT_TOL = 0.09f; // fraction of h: overlays (score banner, 'world record' text) crossing the top cactus
     private int runFromTop(int x, int pb, int tol) {
+        tol = Math.max(tol, (int) (TEXT_TOL * h));
         int last = -1, miss = 0;
         int hud = (int) (HUD_FRAC * h);
         for (int y = hud; y < pb; y++) {
@@ -274,6 +331,7 @@ final class Vision {
     }
 
     private int runFromBottom(int x, int pb, int tol) {
+        tol = Math.max(tol, (int) (TEXT_TOL * h)); // shadow bands / watermarks crossing the bottom cactus
         int first = -1, miss = 0;
         for (int y = pb - 1; y >= 0; y--) {
             byte c = cls[y * w + x];
@@ -284,6 +342,14 @@ final class Vision {
         return first < 0 ? 0 : pb - first;
     }
 
+    static final float TILT_FRAC = 0.05f;
+    /** median of the valid runs in one third (k = 0 left, 2 right) of columns a..b; NaN when that third has none */
+    private static float thirdMedian(int[] run, int a, int b, int k, float minRun) {
+        int n = b - a + 1, s = a + k * n / 3, e = a + (k + 1) * n / 3; int[] v = new int[Math.max(1, e - s)]; int m = 0;
+        for (int x = s; x < e; x++) if (run[x] >= minRun) v[m++] = run[x];
+        if (m == 0) return Float.NaN;   // NaN never counts as a lean
+        Arrays.sort(v, 0, m); return v[m / 2];
+    }
     private Obstacle buildObstacle(int x0, int x1, int pb, float minRun, boolean edge) {
         int width = x1 - x0 + 1;
         int a = x0 + width / 5, b = x1 - width / 5;
@@ -297,9 +363,21 @@ final class Vision {
             if (br >= minRun) bt[nb++] = br;
         }
         boolean hasTop = nt >= n * 0.4f, hasBot = nb >= n * 0.4f;
+        if (DEBUG_TPL) { StringBuilder sb = new StringBuilder("cols " + x0 + "-" + x1 + " top:"); for (int i = a; i <= b; i++) sb.append(' ').append(topRun[i]); sb.append(" bot:"); for (int i = a; i <= b; i++) sb.append(' ').append(botRun[i]); System.err.println(sb); }
         float medTop = 0, medBot = 0;
         if (hasTop) { Arrays.sort(t, 0, nt); medTop = t[nt / 2]; }
         if (hasBot) { Arrays.sort(bt, 0, nb); medBot = bt[nb / 2]; }
+        // tilted cactus (later in the game): its edge differs a lot from column to column. Measure it over the full
+        // width and take its far end (90th percentile), not the median, or the gap looks far bigger than it is.
+        // a real lean: fully on screen, and the median edge of the left third differs from the right third's
+        boolean tiltTop = !edge && hasTop && Math.abs(thirdMedian(topRun, a, b, 0, minRun) - thirdMedian(topRun, a, b, 2, minRun)) > TILT_FRAC * h;
+        boolean tiltBot = !edge && hasBot && Math.abs(thirdMedian(botRun, a, b, 0, minRun) - thirdMedian(botRun, a, b, 2, minRun)) > TILT_FRAC * h;
+        if (tiltTop || tiltBot) {
+            int[] ft = new int[width], fb = new int[width]; int mt = 0, mb = 0;
+            for (int x = x0; x <= x1; x++) { if (topRun[x] >= minRun) ft[mt++] = topRun[x]; if (botRun[x] >= minRun) fb[mb++] = botRun[x]; }
+            if (tiltTop && mt > 0) { Arrays.sort(ft, 0, mt); medTop = ft[(int) (mt * 0.9f)]; }
+            if (tiltBot && mb > 0) { Arrays.sort(fb, 0, mb); medBot = fb[(int) (mb * 0.9f)]; }
+        }
 
         Obstacle o = new Obstacle();
         float bodyW = Math.min(width, 0.20f * w);
@@ -314,6 +392,7 @@ final class Vision {
         float prior = GAP_FRAC * h;
         // gaps are 0.23-0.33 h in the real game: accept anything plausible, only fall back when one edge is missing/garbage
         boolean consistent = hasTop && hasBot && (gBot - gTop) > 0.17f * h && (gBot - gTop) < 0.42f * h;
+        if ((tiltTop || tiltBot) && hasTop && hasBot && gBot - gTop > 0.05f * h) consistent = true;   // a tilted edge narrows the gap: keep it
         if (!consistent) {
             // the gap is the same size every time: trust the edge that is easier to see (bottom) and derive the other
             if (hasBot) gTop = gBot - prior;
@@ -393,7 +472,7 @@ final class Vision {
         if (ringRadCache == R) return;
         ringRadCache = R;
         // variants: offsets for radii R-5 (inside sample), R-1, R, R+1, R+2
-        int[] radii = {R - 5, R - 1, R, R + 1, R + 2};
+        int[] radii = {R - 5, R - 1, R, R + 1, R + 2, R + 5};
         int n = 0;
         for (int k = 0; k < RING_ANG; k++) if (Math.cos(2 * Math.PI * k / RING_ANG) >= -0.55) n++;
         ringAngles = n;
@@ -412,6 +491,18 @@ final class Vision {
     }
 
     /** fraction of ring samples that look like "white ring around a non-white ball" for centre (cx,cy) and radius set rv (1..3 = R-1..R+1 base) */
+    static boolean RING_V2 = !Boolean.getBoolean("ringv1");
+    private int[] satCh;
+    /** saturation (max-min) at the whitest of the ring samples for angle i */
+    private int satAt(int cx, int cy, int i) {
+        int best = -1, sat = 255;
+        for (int v = 1; v <= 4; v++) {
+            int x = cx + ringDx[v][i] - stripX0, y = cy + ringDy[v][i];
+            if (x < 0 || x >= stripW || y < 0 || y >= h) continue;
+            int m = minCh[y * stripW + x]; if (m > best) { best = m; sat = satCh[y * stripW + x]; }
+        }
+        return sat;
+    }
     private float ringScore(int cx, int cy, int pb, int giveUpBelow) {
         int n = ringAngles, hits = 0, miss = 0, maxMiss = n - giveUpBelow;
         for (int i = 0; i < n; i++) {
@@ -426,7 +517,14 @@ final class Vision {
             boolean hit = false;
             if (xi >= 0 && xi < stripW && yi >= 0 && yi < pb) {
                 int inner = minCh[yi * stripW + xi];
-                hit = ring >= 170 && ring - inner >= 70;
+                if (RING_V2) {
+                    int xo = cx + ringDx[5][i] - stripX0, yo = cy + ringDy[5][i];
+                    int ringSat = satAt(cx, cy, i);
+                    boolean white = ring >= 175 && ringSat <= 45;
+                    boolean outerC = false;
+                    if (xo >= 0 && xo < stripW && yo >= 0 && yo < pb) { int om = minCh[yo * stripW + xo], os = satCh[yo * stripW + xo]; outerC = ring - om >= 60 || os >= 60; }
+                    hit = white && (ring - inner >= 45 || outerC);
+                } else hit = ring >= 170 && ring - inner >= 70;
             }
             if (hit) hits++;
             else if (++miss > maxMiss) return 0;
@@ -434,51 +532,112 @@ final class Vision {
         return hits / (float) n;
     }
 
+    // ---- learned picture of the ball: averaged from confident ring detections, used when the ring test fails
+    // (pale avatar on a pale sky, ball touching a button or a "+10"). Grey levels, every 2nd pixel inside the disc.
+    static final int TPL_MIN = 10; static final float TPL_MAX_MAD = 0.9f;
+    private float[] tpl; private int[] tplDx, tplDy; private int tplN, tplCount, tplR = -1;
+    private void tplOffsets(int R) {
+        int n = 0; for (int dy = -R; dy <= R; dy += 2) for (int dx = -R; dx <= R; dx += 2) if (dx * dx + dy * dy <= R * R) n++;
+        tplDx = new int[n]; tplDy = new int[n]; n = 0;
+        for (int dy = -R; dy <= R; dy += 2) for (int dx = -R; dx <= R; dx += 2) if (dx * dx + dy * dy <= R * R) { tplDx[n] = dx; tplDy[n] = dy; n++; }
+        tplN = n; tpl = new float[n]; tplCount = 0; tplR = R;
+    }
+    private static int grey(int p) { return (((p >> 16) & 255) + ((p >> 8) & 255) + (p & 255)) / 3; }
+    private void learnTemplate(int[] pix, int cx, int cy) {
+        int R = Math.round(ringRLocked) - 2;
+        if (R != tplR) tplOffsets(R);
+        if (cx - R < 0 || cx + R >= w || cy - R < 0 || cy + R >= h) return;
+        float a = tplCount == 0 ? 1f : (tplCount < 20 ? 1f / (tplCount + 1) : 0.05f);
+        for (int i = 0; i < tplN; i++) tpl[i] += a * (grey(pix[(cy + tplDy[i]) * w + cx + tplDx[i]]) - tpl[i]);
+        tplCount++;
+    }
+    private void findBirdTemplate(Result res, int[] pix, int pb, float lastBy) {
+        if (tplCount < TPL_MIN || lastBy < 0) return;
+        int R = tplR, cxa = Math.round(0.20f * w), cxb = Math.round(0.29f * w);
+        int ya = Math.max(R, Math.round(lastBy - 0.12f * h)), yb = Math.min(pb - R / 2, Math.round(lastBy + 0.12f * h));
+        ya = Math.max(ya, Math.round(HUD_FRAC * h));
+        float tm = 0; for (int i = 0; i < tplN; i++) tm += tpl[i]; tm /= tplN;
+        float best = Float.MAX_VALUE; int bx = -1, by = -1;
+        for (int pass = 0; pass < 2; pass++) {
+            int x0 = pass == 0 ? cxa : bx - 2, x1 = pass == 0 ? cxb : bx + 2, y0 = pass == 0 ? ya : by - 2, y1 = pass == 0 ? yb : by + 2, st = pass == 0 ? 2 : 1;
+            for (int cy = y0; cy <= y1; cy += st) for (int cx = x0; cx <= x1; cx += st) {
+                if (cx - R < 0 || cx + R >= w || cy - R < 0 || cy + R >= h || inCactus(res, cx, cy)) continue;
+                float pm = 0; for (int i = 0; i < tplN; i++) pm += grey(pix[(cy + tplDy[i]) * w + cx + tplDx[i]]); pm /= tplN;
+                float mad = 0; for (int i = 0; i < tplN; i++) mad += Math.abs(grey(pix[(cy + tplDy[i]) * w + cx + tplDx[i]]) - pm - (tpl[i] - tm));
+                mad /= tplN;
+                float pd = 0; for (int i = 0; i < tplN; i++) pd += Math.abs(grey(pix[(cy + tplDy[i]) * w + cx + tplDx[i]]) - pm); pd /= tplN;
+                mad = mad / tplDev() + (pd < 0.6f * tplDev() ? 1f : 0f);   // flat sky / plain areas cannot pass
+                if (mad < best) { best = mad; bx = cx; by = cy; }
+            }
+            if (bx < 0) return;
+        }
+        lastTplMad = best;
+        if (DEBUG_TPL) System.err.printf("tpl %.3f%n", best);
+        if (best > TPL_MAX_MAD) return;
+        res.birdFound = true; res.bx = bx; res.by = by; res.br = R;
+    }
+    /** a live ball's centre is never inside a cactus: the round cracked caps otherwise pass for a pale ball */
+    static boolean inCactus(Result res, int cx, int cy) {
+        for (Obstacle o : res.obstacles)
+            if (cx >= o.x0 && cx <= o.x1 && ((o.hasTop && cy < o.gapTop) || (o.hasBottom && cy > o.gapBottom))) return true;
+        return false;
+    }
+    float lastTplMad = -1; static boolean DEBUG_TPL = Boolean.getBoolean("tpl.debug");
+    private float tplDev() { float tm = 0; for (int i = 0; i < tplN; i++) tm += tpl[i]; tm /= tplN; float d = 0; for (int i = 0; i < tplN; i++) d += Math.abs(tpl[i] - tm); return Math.max(1f, d / tplN); }
+
+    // ring radius differs between skins / devices (phone 0.083 w, 30 Nov video 0.072 w): try several, then lock on
+    static final float[] RING_RS = {0.068f, 0.072f, 0.077f, 0.083f, 0.089f};
+    private float ringRLocked = -1; private int ringLockHits;
     private void findBirdRing(Result res, int[] pix, int pb, float lastBy) {
-        int R = Math.round(RING_R * w);
-        ringTables(R);
-        int cxa = Math.round(0.215f * w), cxb = Math.round(0.29f * w);
-        stripX0 = Math.max(0, cxa - R - 3);
-        int sx1 = Math.min(w, cxb + R + 4);
+        int Rmax = Math.round(0.095f * w);
+        int cxa = Math.round(0.20f * w), cxb = Math.round(0.29f * w);
+        stripX0 = Math.max(0, cxa - Rmax - 7);
+        int sx1 = Math.min(w, cxb + Rmax + 8);
         stripW = sx1 - stripX0;
-        if (minCh == null || minCh.length < stripW * h) minCh = new int[stripW * h];
+        if (minCh == null || minCh.length < stripW * h) { minCh = new int[stripW * h]; satCh = new int[stripW * h]; }
         for (int y = 0; y < pb; y++) {
             int o = y * w, so = y * stripW;
             for (int x = stripX0; x < sx1; x++) {
                 int p = pix[o + x];
                 int r = (p >> 16) & 255, g = (p >> 8) & 255, b = p & 255;
-                minCh[so + x - stripX0] = Math.min(r, Math.min(g, b));
+                int mn = Math.min(r, Math.min(g, b)); minCh[so + x - stripX0] = mn; satCh[so + x - stripX0] = Math.max(r, Math.max(g, b)) - mn;
             }
         }
-        int cya = Math.round(HUD_FRAC * h), cyb = pb - R / 2;
-        int need = (int) Math.ceil(RING_MIN_SCORE * ringAngles);
-        float best = 0; int bcx = -1, bcy = -1;
-        // look near the last known height first (cheap), then everywhere
-        for (int pass = 0; pass < 2 && best < RING_MIN_SCORE; pass++) {
-            int ya = cya, yb = cyb;
-            if (pass == 0) {
-                if (lastBy < 0) continue;
-                ya = Math.max(cya, Math.round(lastBy - 0.12f * h)); yb = Math.min(cyb, Math.round(lastBy + 0.12f * h));
-            }
-            for (int cy = ya; cy <= yb; cy += 2) {
-                for (int cx = cxa; cx <= cxb; cx += 2) {
-                    float s = ringScore(cx, cy, pb, need - 4);
-                    if (s > best) { best = s; bcx = cx; bcy = cy; }
+        int[] cand;
+        if (ringRLocked > 0) { int R0 = Math.round(ringRLocked); cand = new int[]{R0 - 1, R0, R0 + 1}; }
+        else { cand = new int[RING_RS.length]; for (int i = 0; i < cand.length; i++) cand[i] = Math.round(RING_RS[i] * w); }
+        float best = 0; int bcx = -1, bcy = -1, bR = -1;
+        for (int R : cand) {
+            ringTables(R);
+            int cya = Math.round(HUD_FRAC * h), cyb = pb - R / 2;
+            int need = (int) Math.ceil(RING_MIN_SCORE * ringAngles);
+            float bs = 0; int sx = -1, sy = -1;
+            for (int pass = 0; pass < 2 && bs < RING_MIN_SCORE; pass++) {
+                int ya = cya, yb = cyb;
+                if (pass == 0) {
+                    if (lastBy < 0) continue;
+                    ya = Math.max(cya, Math.round(lastBy - 0.12f * h)); yb = Math.min(cyb, Math.round(lastBy + 0.12f * h));
                 }
+                for (int cy = ya; cy <= yb; cy += 2)
+                    for (int cx = cxa; cx <= cxb; cx += 2) {
+                        if (inCactus(res, cx, cy)) continue;
+                        float sc = ringScore(cx, cy, pb, need - 4);
+                        if (sc > bs) { bs = sc; sx = cx; sy = cy; }
+                    }
             }
+            if (sx < 0) continue;
+            for (int cy = sy - 2; cy <= sy + 2; cy++)
+                for (int cx = sx - 2; cx <= sx + 2; cx++) { if (inCactus(res, cx, cy)) continue; float sc = ringScore(cx, cy, pb, 0); if (sc > bs) { bs = sc; sx = cx; sy = cy; } }
+            if (bs > best + 0.02f || (Math.abs(bs - best) <= 0.02f && R > bR)) { best = bs; bcx = sx; bcy = sy; bR = R; }
         }
-        if (bcx < 0 || best < RING_MIN_SCORE - 0.12f) return;
-        // refine to 1 px
-        for (int cy = bcy - 2; cy <= bcy + 2; cy++) {
-            for (int cx = bcx - 2; cx <= bcx + 2; cx++) {
-                float s = ringScore(cx, cy, pb, 0);
-                if (s > best) { best = s; bcx = cx; bcy = cy; }
-            }
+        if (bcx < 0 || best < RING_MIN_SCORE) return;
+        if (best > 0.8f) { // confident: lock the radius after a few agreeing frames
+            if (ringRLocked < 0) { if (++ringLockHits >= 5) ringRLocked = bR; } else ringRLocked = 0.9f * ringRLocked + 0.1f * bR;
         }
-        if (best < RING_MIN_SCORE) return;
+        if (best > 0.8f && ringRLocked > 0) learnTemplate(pix, bcx, bcy);
         res.birdFound = true;
         res.bx = bcx;
         res.by = bcy;
-        res.br = R - 2; // same scale as the orange detector (radius of the coloured ball)
+        res.br = bR - 2; // same scale as the orange detector (radius of the coloured ball)
     }
 }

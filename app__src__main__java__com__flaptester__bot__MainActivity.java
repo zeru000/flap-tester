@@ -99,6 +99,15 @@ public class MainActivity extends Activity {
         });
         root.addView(ov);
 
+        CheckBox dbg = new CheckBox(this);
+        dbg.setText("Show what the bot sees: bird box + gap lines + planned path (takes effect at next Start)");
+        dbg.setChecked(prefs.getBoolean("debugOverlay", false));
+        dbg.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
+            @Override
+            public void onCheckedChanged(CompoundButton c, boolean on) { prefs.edit().putBoolean("debugOverlay", on).apply(); }
+        });
+        root.addView(dbg);
+
         stats = new TextView(this);
         stats.setTypeface(Typeface.MONOSPACE);
         stats.setPadding(0, pad / 2, 0, pad / 2);

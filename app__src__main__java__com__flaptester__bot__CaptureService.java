@@ -47,6 +47,15 @@ public class CaptureService extends Service {
     private VirtualDisplay display;
     private ImageReader reader;
     private HandlerThread thread;
+    // Update 6: the phone sometimes delivers or processes a frame 50-300 ms late, and a tap used to wait for the next frame.
+    // The pilot now says when it plans to tap next; this timer thread fires that tap if no newer frame has been handled by then.
+    private HandlerThread timerThread;
+    private Handler timerH;
+    private final java.util.concurrent.ConcurrentLinkedQueue<Double> timerTaps = new java.util.concurrent.ConcurrentLinkedQueue<>();
+    private volatile long planSeq;
+    static volatile int timerFired;
+    // taps are booked at the frame's display time but leave after processing: timer taps keep the same convention
+    private volatile double procLag = 0.03;
     private Handler handler;
     private SharedPreferences prefs;
 
@@ -68,7 +77,7 @@ public class CaptureService extends Service {
     private boolean wasRunning;
     private long runStartWall;
     private long lastUi;
-    private boolean overlayOn;
+    private boolean overlayOn, debugOn;
     private int[] ignore;
     private String lastStatus = "";
 
@@ -108,6 +117,8 @@ public class CaptureService extends Service {
     private void setup(int code, Intent data) {
         prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
         overlayOn = prefs.getBoolean("overlay", false);
+        debugOn = prefs.getBoolean("debugOverlay", false);
+        Pilot.VIZ = debugOn; // the planner only keeps its planned path / predicted gap when the drawing is on
 
         DisplayMetrics dm = new DisplayMetrics();
         DisplayManager dmg = (DisplayManager) getSystemService(Context.DISPLAY_SERVICE);
@@ -134,6 +145,9 @@ public class CaptureService extends Service {
             }
         });
 
+        timerThread = new HandlerThread("flap-timer", Process.THREAD_PRIORITY_URGENT_DISPLAY);
+        timerThread.start();
+        timerH = new Handler(timerThread.getLooper());
         thread = new HandlerThread("flap-vision", Process.THREAD_PRIORITY_URGENT_DISPLAY);
         thread.start();
         handler = new Handler(thread.getLooper());
@@ -248,7 +262,16 @@ public class CaptureService extends Service {
             if (!armed) { ui(t, "WAITING FOR GAME (open it, bird must be visible)"); return; }
         }
 
+        // a newer frame is being handled: cancel the planned timer tap, and tell the pilot about any the timer already fired
+        planSeq++;
+        if (timerH != null) timerH.removeCallbacksAndMessages(null);
+        for (Double ft; (ft = timerTaps.poll()) != null; ) if (brain.pilot != null && brain.running) brain.pilot.timerTap(ft);
         int act = brain.onFrame(res, t, frameStatic);
+        { double lag = now() - t; if (lag >= 0 && lag < 0.3) procLag += 0.1 * (lag - procLag); }
+        if (debugOn) {
+            TapService dts = TapService.instance;
+            if (dts != null) dts.showDebug(Pilot.snapshot(res, brain.pilot, t), realW / (float) w, realH / (float) h);
+        }
 
         if (brain.running) {
             restartStreak = 0;
@@ -269,7 +292,7 @@ public class CaptureService extends Service {
                 }
                 ts.tap(tx, ty);
             }
-        }
+        } else scheduleTimerTap();
         // game gone for a while: stop poking the screen until the bird shows up again
         if (!brain.running && (restartStreak > 24 || (!res.birdFound && brain.idleSeconds(t) > 30))) {
             armed = false;
@@ -279,6 +302,28 @@ public class CaptureService extends Service {
             return;
         }
         ui(t, null);
+    }
+
+    private void scheduleTimerTap() {
+        Pilot pl = brain.pilot;
+        if (timerH == null || pl == null || !brain.running || Double.isNaN(pl.nextTapAt)) return;
+        TapService ts = TapService.instance;
+        if (ts == null || !(gamePkg == null || gamePkg.equals(TapService.front))) return;
+        final double lagNow = procLag;
+        long delay = Math.round((pl.nextTapAt + lagNow + 0.008 - now()) * 1000);
+        if (delay < 0 || delay > 400) return;
+        final long seq = planSeq;
+        timerH.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                if (!active || planSeq != seq) return;
+                TapService t2 = TapService.instance;
+                if (t2 == null) return;
+                timerTaps.add(now() - lagNow);
+                timerFired++;
+                t2.tap(realW * 0.55f, realH * 0.55f);
+            }
+        }, delay);
     }
 
     private void ui(double t, String override) {
@@ -307,7 +352,7 @@ public class CaptureService extends Service {
             String line = String.format(Locale.US, "%tT,run %d,score %d,%s,%ds,speed %.2f w/s,%s,aim %+.2f,margin %.2f,lag %.0fms,%s",
                     System.currentTimeMillis(), attempt, score, cause, dur, brain.speedWps(),
                     brain.isDay ? "DAY" : "NIGHT", p.aimBias, p.margin, (p.latency + p.latencyBias) * 1000, brain.lastInfo)
-                    + "," + brain.lastTrace + " TAPSTAT " + TapService.stats();
+                    + "," + brain.lastTrace + " TAPSTAT " + TapService.stats() + " timerTaps=" + timerFired;
             FileWriter fw = new FileWriter(new File(getFilesDir(), "runs.csv"), true);
             fw.write(line + "\n");
             fw.close();
@@ -343,9 +388,10 @@ public class CaptureService extends Service {
         try { if (reader != null) reader.close(); } catch (Throwable ignored) { }
         try { if (projection != null) projection.stop(); } catch (Throwable ignored) { }
         try { if (thread != null) thread.quitSafely(); } catch (Throwable ignored) { }
+        try { if (timerThread != null) timerThread.quitSafely(); } catch (Throwable ignored) { }
         display = null; reader = null; projection = null;
         TapService ts = TapService.instance;
-        if (ts != null) ts.hideOverlay();
+        if (ts != null) { ts.hideOverlay(); ts.hideDebug(); }
         stopForeground(true);
     }
 

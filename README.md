@@ -9,6 +9,67 @@ An Android app that plays a Flappy-Bird-style game (desert theme, cactus pipes, 
 3. Install `app-debug.apk` on the phone. Allow screen capture and turn on the app's Accessibility service.
 4. Open the game. The bot starts once it sees the bird.
 
+## Update 6 (4 Dec 2026): taps no longer wait for late frames, correct flap height
+
+Built from "Run log 3" (6 runs, 120-610 points). That log showed the game on this phone is much harder than the old
+video the simulator copied: gaps shrink from 0.29 to 0.19 of the screen height by cactus 24 (video: 0.365 to 0.245),
+and the speed reaches 0.60-0.65. The simulator is now matched to the log (it averages 36 cacti with the Update 5 bot;
+the phone averaged ~33), and the "~1 650 points" quoted for Update 5 was for the old, easier game.
+- **Taps no longer wait for the next frame.** About 1 frame in 10 arrives 50-300 ms late on this phone, and the bot
+  could not tap until it came. In the simulator, removing those hiccups alone took the bot from 47 to 119 cacti. The
+  pilot now says when it plans to tap next, and a separate timer thread fires that tap if no newer frame has been
+  handled by then. Planning also counts on the next frame sometimes being late.
+- **Correct flap height.** The bot placed each flap using its assumed flap height, then learned the flap height from
+  that placement: a loop that drifted (0.079 of the screen learned, 0.068 real). It now finds the flap moment where the
+  fall before it and the rise after it meet.
+- **Less work per frame.** The old planner still ran on every frame only to fill log fields; it is skipped now, which
+  leaves more time for vision and the pilot (fewer late frames).
+
+Phone-matched simulator, the same 180 games for each: Update 5 bot 35.7 cacti on average (~360 points), Update 6
+80.7 (~810 points, best 380 cacti). Update 6.1 adds a little more room above the bottom cactus (0.006 of the screen):
+89 -> 102 cacti on average (~1 020 points) on 180 fresh games, best 469 cacti. 4 000 points is not reached yet. The run log now ends with "timerTaps=N", the number
+of taps the timer fired.
+
+## Update 5 (1 Dec 2026): fewer false balls, tilted cacti measured correctly
+
+Vision fixes found while running the same bot on an iPhone (same game). On 637 frames of the 8.53 PM video the bot
+now finds the ball in 615 of 619 gameplay frames (was 604). In all 28 frames where its answer changed, the new one is right:
+- **No more "balls" on cactus caps and coins.** The round cracked caps and gold coins sometimes passed for the ball, so
+  the pilot planned around a ball ~100 px away from the real one. A ball can't be inside a cactus, so those spots are
+  now skipped, and once the ball's size is known, much smaller orange blobs are ignored.
+- **Learned ball picture.** When the outline test fails (pale ball on a pale sky, ball next to a "+10"), the bot
+  searches for the ball's own picture, learned from the frames where it was sure.
+- **Tilted cacti** (later in the game) are measured at their lowest point instead of their middle, which sat up to
+  ~150 px off.
+
+The pilot's planning is unchanged (new tuning knobs are added but left at neutral). Simulator with realistic phone
+noise, 120 games: ~140 cacti on average (~1 650 points); about a third of rounds pass 2 000 points.
+
+## Update 4 (1 Dec 2026): new pilot, any-skin vision, presses "Play again" by itself
+
+**Keeps playing until you stop it.** On the new game-over screen ("You helped the group fly ... meters") the big
+"Play again" label made the button invisible to the bot, so it tapped a fallback spot (the leaderboard row) and then
+paused. The button finder now handles that screen: tested on your screenshot, on all 4 774 gameplay frames of the
+8.53 PM video (no false alarms) and on the older video. In a 10-minute test session it pressed "Play again" after all
+17 games (0 stuck).
+
+**New pilot (`Pilot.java`) decides every flap.** Built from the 8.53 PM gameplay video (score 0 -> 1 320):
+- moving cactus gaps (they start at ~300 points, exactly where the old bot stalled) are perfect waves: 0.315 per second,
+  +-0.048 of the screen height. The pilot predicts them, including how unsure it still is about a new one.
+- plans every flap / no-flap choice ~2 s ahead, weighing the risk of touching each cactus edge.
+- detects the exact moment each flap shows on screen and learns gravity, flap height and tap delay from it.
+
+**Vision now sees any bird skin** (grey face in a white ring, as in the video): bird found in 99 % of frames (was 4 %),
+cactus gap edges within ~2.5 px (top edge was wrong in 55 % of frames: score banner text, pale sky, dark shadow bands).
+
+**New toggle: "Show what the bot sees"** (on the app screen, takes effect at the next Start). Draws over the game:
+cyan box = bird it found, red lines = cactus gap edges it found (dashed = guessed), blue lines = where it expects the
+gap to be when the bird arrives, magenta line + dots = the flight path and flaps it plans. The colours are ones the
+bot's own vision ignores, because the screen capture records the drawing too. Leave it off for record attempts.
+
+Simulator built from the video, realistic phone noise (tap delay 85 +- 30 ms): see the PR for the latest numbers.
+**Not yet tested on the real phone** - please send a run log after 20+ runs.
+
 ## Status (30 Nov 2026, update 3): NOT yet at the 2 000-point goal
 
 Target set by the owner: the bot should score **more than 2 000** before it is installed again.
@@ -111,7 +172,8 @@ Tip: one lucky run sets the high score, so leaving the bot running for hours rai
 | File | What it does |
 |---|---|
 | `app__src__main__java__com__flaptester__bot__Vision.java` | Reads one screenshot: cactus gaps, bird (orange detector + any-colour ring detector), emoji pickups, Play-again button |
-| `..._Brain.java` | Tracks the bird and cactus, learns physics, decides tap / no tap (centre rule + planner) |
+| `..._Brain.java` | Run tracking, scoring, log, start/restart taps; hands every flap decision to Pilot |
+| `..._Pilot.java` | Update 4 controller: moving-gap prediction, 2 s risk planner, flap-moment detection |
 | `..._Params.java` | Learned values saved on the phone |
 | `..._CaptureService.java` | Screen capture loop, run log (`runs.csv`) |
 | `..._TapService.java` | Taps via Accessibility |

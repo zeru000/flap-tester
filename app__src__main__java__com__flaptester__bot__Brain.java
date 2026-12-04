@@ -84,6 +84,10 @@ final class Brain {
         this.w = w;
         this.h = h;
         this.listener = l;
+        this.pilot = USE_PILOT ? new Pilot(pilotParams(), w, h) : null;
+        // Update 6.1: a little more room above the bottom cactus (0.006 of the screen); phone-matched simulator, two sets of
+        // fresh games: 87 -> 104 and 89 -> 102 cacti on average
+        if (pilot != null) pilot.padBot = 0.006;
     }
 
     // ===================================================================
@@ -91,9 +95,21 @@ final class Brain {
         lastMask = -1; lastDepth = -1;
         boolean was = running;
         int act = onFrameInner(r, t, frameStatic);
+        if (pilot != null && !frameStatic) {
+            // Pilot (update 4) decides every flap while a run is going; Brain keeps run tracking, scoring, logging and
+            // its start / fallback restart taps. A 'Play again' press comes from whichever sees the button.
+            int pa = pilot.onFrame(r, t, frameStatic);
+            if (running && act != RESTART) act = pa == TAP ? TAP : NONE;
+            else if (pa == RESTART) act = RESTART;
+        }
         if (was && !frameStatic) record(r, t, act);
         return act;
     }
+
+    static boolean USE_PILOT = !Boolean.getBoolean("nopilot");
+    final Pilot pilot;
+    /** Pilot keeps its own physics (so the two never overwrite each other); start values measured on the 30 Nov video */
+    private static Params pilotParams() { Params q = new Params(); q.gFrac = 1.05; q.apexFrac = 0.0644; q.latency = 0.085; return q; }
 
     private int onFrameInner(Vision.Result r, double t, boolean frameStatic) {
         pb = r.playBottom > 0 ? r.playBottom : h;
@@ -147,7 +163,7 @@ final class Brain {
                     estV += gPx() * dt;
                     estT = t;
                     birdY = estY; vyFast = estV;
-                    return control(t, r);
+                    return pilot != null ? NONE : control(t, r);   // Update 6: Pilot flies; the old planner only cost CPU
                 }
             }
             return NONE;
@@ -164,7 +180,7 @@ final class Brain {
         trackPhysics(t);
         if (ESTIM) estUpdate(t, birdY);
         estT = t; estY = birdY; estV = vyFast;
-        return control(t, r);
+        return pilot != null ? NONE : control(t, r);   // Update 6: Pilot flies; the old planner only cost CPU
     }
 
     double speedWps() { return speed > 0 ? speed / w : 0; }
