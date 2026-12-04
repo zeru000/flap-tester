@@ -26,7 +26,8 @@ the phone averaged ~33), and the "~1 650 points" quoted for Update 5 was for the
   leaves more time for vision and the pilot (fewer late frames).
 
 Phone-matched simulator, the same 180 games for each: Update 5 bot 35.7 cacti on average (~360 points), Update 6
-80.7 (~810 points, best 380 cacti). 4 000 points is not reached yet. The run log now ends with "timerTaps=N", the number
+80.7 (~810 points, best 380 cacti). Update 6.1 adds a little more room above the bottom cactus (0.006 of the screen):
+89 -> 102 cacti on average (~1 020 points) on 180 fresh games, best 469 cacti. 4 000 points is not reached yet. The run log now ends with "timerTaps=N", the number
 of taps the timer fired.
 
 ## Update 5 (1 Dec 2026): fewer false balls, tilted cacti measured correctly

@@ -85,6 +85,9 @@ final class Brain {
         this.h = h;
         this.listener = l;
         this.pilot = USE_PILOT ? new Pilot(pilotParams(), w, h) : null;
+        // Update 6.1: a little more room above the bottom cactus (0.006 of the screen); phone-matched simulator, two sets of
+        // fresh games: 87 -> 104 and 89 -> 102 cacti on average
+        if (pilot != null) pilot.padBot = 0.006;
     }
 
     // ===================================================================
